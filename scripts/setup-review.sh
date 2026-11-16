@@ -2,10 +2,12 @@
 # setup-review.sh — prr skill step 1: resolve a PR, create an isolated
 # detached worktree, gather the review artifacts, and detect the mode:
 # a full review, a self-review of your own PR (full pass, report-only), or
-# a re-review of a PR you already reviewed.
+# a re-review of a PR you already reviewed. --branch does the same for a local
+# branch with no PR: a branch review, report-only, with no GitHub calls.
 #
 # Usage:  setup-review.sh [--silent] [--noeyes] [--full] [--allow-conflicts] <PR-url-or-number> [owner/repo]
 #         setup-review.sh --threads <PR-url-or-number> [owner/repo]
+#         setup-review.sh --branch [<dir>] [--base=<ref>]
 # A full PR URL works from any directory; a bare PR number must be run from
 # inside the PR's git repo.
 #
@@ -41,6 +43,8 @@ noeyes=0
 threads=0
 force_full=0
 allow_conflicts=0
+branch_mode=0
+base_ref=""
 _args=()
 for _a in "$@"; do
   case "$_a" in
@@ -50,6 +54,8 @@ for _a in "$@"; do
     # A full review even when you already reviewed this PR (a major rework).
     --full|full) force_full=1 ;;
     --allow-conflicts|conflicts) allow_conflicts=1 ;;
+    --branch|branch) branch_mode=1 ;;
+    --base=*) base_ref="${_a#--base=}" ;;
     *) _args+=("$_a") ;;
   esac
 done
@@ -57,6 +63,223 @@ done
 # empty array expansion under `set -u`, and `setup-review.sh --silent` with no
 # PR is exactly that. Falling through to the usage error below is the point.
 if ((${#_args[@]})); then set -- "${_args[@]}"; else set --; fi
+
+if [[ -n "$base_ref" ]] && ((!branch_mode)); then
+  echo "error: --base=<ref> applies only to --branch; a PR's base comes from GitHub" >&2
+  exit 2
+fi
+
+# The Source C line of the self-review and branch-review context blocks,
+# extracted so both print the same three variants from the same variables.
+print_source_c_line() {
+  self_c_on="$(printf '%s' "${PRR_SOURCE_C_SELF_REVIEW:-}" | tr '[:upper:]' '[:lower:]')"
+  legacy_c="${PRR_SELF_REVIEW_C:-}"
+  case "$legacy_c" in off|none|false|0) legacy_c="" ;; esac
+  self_c=""
+  case "$self_c_on" in
+    1|on|true|yes) self_c="${PRR_SOURCE_C_MODEL:-$legacy_c}" ;;
+    "")            self_c="$legacy_c" ;;
+  esac
+  if [[ -n "$self_c" ]]; then
+    echo "  source C:        on by default, model $self_c (noC to skip)"
+  elif [[ "$self_c_on" =~ ^(1|on|true|yes)$ ]]; then
+    echo "  source C:        opt-in (PRR_SOURCE_C_SELF_REVIEW is on, but PRR_SOURCE_C_MODEL is unset)"
+  else
+    echo "  source C:        opt-in (set PRR_SOURCE_C_SELF_REVIEW=on to run it on every self-review)"
+  fi
+}
+
+# --- Branch review (no PR) -----------------------------------------------
+# A review of the commits on a local git branch against a base. It never calls
+# gh or Slack; its only network use is a best-effort `git fetch origin` when no
+# --base is given. It runs to completion here and exits, before any PR-mode
+# code below, so none of that can run in branch mode.
+if ((branch_mode)); then
+  dir="${1:-.}"
+  if [[ ! -d "$dir" ]] \
+     || ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "error: '$dir' is not inside a git work tree" >&2
+    exit 2
+  fi
+  toplevel="$(git -C "$dir" rev-parse --show-toplevel)"
+  head_sha="$(git -C "$dir" rev-parse --verify -q 'HEAD^{commit}')" || {
+    echo "error: '$dir' has no commits to review" >&2
+    exit 2
+  }
+  if branch_name="$(git -C "$dir" symbolic-ref --short HEAD 2>/dev/null)" && [[ -n "$branch_name" ]]; then
+    branch_label="$branch_name"
+    key_component="$branch_name"
+  else
+    branch_label="HEAD (detached)"
+    key_component="$head_sha"
+  fi
+
+  fetch_note="not tried"
+  if [[ -z "$base_ref" ]] && git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+    if git -C "$dir" fetch -q origin 2>/dev/null; then
+      fetch_note="ok"
+    else
+      fetch_note="failed"
+    fi
+  fi
+  if [[ -n "$base_ref" ]]; then
+    base="$base_ref"
+  else
+    base=""
+    for cand in "$(git -C "$dir" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)" \
+                origin/main origin/master main master; do
+      [[ -n "$cand" ]] || continue
+      if git -C "$dir" rev-parse --verify --quiet "${cand}^{commit}" >/dev/null 2>&1; then
+        base="$cand"
+        break
+      fi
+    done
+    if [[ -z "$base" ]]; then
+      echo "error: could not resolve a base branch for '${branch_label}'; pass --base=<ref>" >&2
+      exit 2
+    fi
+  fi
+  [[ "$fetch_note" == failed ]] && fetch_note="failed (using the last fetched $base)"
+
+  merge_base="$(git -C "$dir" merge-base "$base" "$head_sha" 2>/dev/null)" \
+    || { echo "error: no merge base between '$base' and '${branch_label}'" >&2; exit 2; }
+  if [[ "$merge_base" == "$head_sha" ]]; then
+    echo "nothing to review: ${branch_label} has no commits ahead of ${base}"
+    exit 3
+  fi
+
+  # The branch key stands in for the PR number in every /tmp/pr-<K>-* path.
+  # Ceiling: a real PR numbered 9000000-9999999, or two branches hashing alike,
+  # would share these files. The key is deterministic, so re-running setup on
+  # the same branch reuses it.
+  csum="$(printf '%s' "${toplevel}|${key_component}" | cksum | awk '{print $1}')"
+  key=$(( 9000000 + (csum % 1000000) ))
+
+  wt="/tmp/pr-${key}-wt"
+  view="/tmp/pr-${key}-view.json"
+  diff_f="/tmp/pr-${key}-diff.txt"
+  comments="/tmp/pr-${key}-comments.json"
+  reviews="/tmp/pr-${key}-reviews.json"
+  mode_f="/tmp/pr-${key}-mode"
+  branch_f="/tmp/pr-${key}-branch"
+  silent_marker="/tmp/pr-${key}-silent"
+
+  # Stale artifacts from an earlier run of this same branch would mislead the
+  # skill; the worktree is handled separately below.
+  rm -f "$view" "$diff_f" "$comments" "$reviews" "$mode_f" "$branch_f" \
+    "$silent_marker" "/tmp/pr-${key}-started" "/tmp/pr-${key}-prior-review.json" \
+    "/tmp/pr-${key}-since-diff.txt" "/tmp/pr-${key}-drift.txt" "/tmp/pr-${key}-ticket.txt" \
+    "/tmp/pr-${key}-conflict-fix.json" "/tmp/pr-${key}-conflict-fix.txt" \
+    "/tmp/pr-${key}-source-b.md" "/tmp/pr-${key}-source-b.log" \
+    "/tmp/pr-${key}-source-c.md" "/tmp/pr-${key}-source-c.log"
+  date +%s > "/tmp/pr-${key}-started"
+
+  # Drop whatever a previous run left registered at $wt, then detach a fresh
+  # worktree of <head> from the reviewed repo itself. The registration lives in
+  # the reviewed repo, so only that repo's git can remove it.
+  if git -C "$toplevel" worktree list --porcelain 2>/dev/null | grep -qF "$wt"; then
+    git -C "$toplevel" worktree remove "$wt" --force 2>/dev/null || true
+    git -C "$toplevel" worktree prune 2>/dev/null || true
+  fi
+  rm -rf "$wt"
+  git -C "$toplevel" worktree add --detach "$wt" "$head_sha" >/dev/null
+
+  git -C "$toplevel" diff "$merge_base" "$head_sha" > "$diff_f"
+  base_sha="$(git -C "$toplevel" rev-parse "${base}^{commit}")"
+  # No rename detection (a rename is listed as its delete and its add) and no
+  # path quoting, so every path is the file's real name, as in a PR's file list.
+  files_json="$(git -C "$toplevel" -c core.quotePath=false diff --no-renames --numstat "$merge_base" "$head_sha" \
+    | jq -Rn '[inputs
+      | rtrimstr("\t")
+      | split("\t")
+      | {path: .[2],
+         additions: (if .[0] == "-" then 0 else (.[0] | tonumber) end),
+         deletions: (if .[1] == "-" then 0 else (.[1] | tonumber) end)}]')"
+
+  # Title: the oldest commit's subject. Body: every commit's full message in
+  # the range, oldest first, joined by a --- line. Author: the newest commit's.
+  old_commit="$(git -C "$toplevel" rev-list --reverse "$merge_base..$head_sha" | head -1)"
+  title="$(git -C "$toplevel" log -1 --format=%s "$old_commit")"
+  body=""
+  ci=0
+  for c in $(git -C "$toplevel" rev-list --reverse "$merge_base..$head_sha"); do
+    msg="$(git -C "$toplevel" log -1 --format=%B "$c")"
+    ((ci)) && body="$body
+---
+"
+    body="${body}${msg%$'\n'}"
+    ci=1
+  done
+  author_name="$(git -C "$toplevel" log -1 --format=%an "$head_sha")"
+
+  jq -n --argjson number "$key" --arg title "$title" --arg body "$body" \
+    --arg headRefName "$branch_label" --arg baseRefName "$base" \
+    --arg baseRefOid "$base_sha" --arg mergeBaseOid "$merge_base" \
+    --arg headRefOid "$head_sha" --arg name "$author_name" --argjson files "$files_json" \
+    '{number: $number, title: $title, body: $body,
+      headRefName: $headRefName, baseRefName: $baseRefName,
+      baseRefOid: $baseRefOid, mergeBaseOid: $mergeBaseOid, headRefOid: $headRefOid,
+      author: {login: "", name: $name}, files: $files,
+      reviews: [], comments: [], state: "LOCAL", reviewDecision: ""}' > "$view"
+  printf '[]' > "$comments"; printf '[]' > "$reviews"
+  printf 'branch-review\n' > "$mode_f"
+  printf '%s\n%s\n%s\n%s\n' "$toplevel" "$head_sha" "$base" "$merge_base" > "$branch_f"
+  : > "$silent_marker"
+
+  printf 'prr setup complete\n'
+  printf '  repo:            %s (local branch, no PR)\n' "$toplevel"
+  printf '  pr:              none; branch review key %s  %s\n' "$key" "$title"
+  printf '  branch:          %s\n' "$branch_label"
+  printf '  base:            %s at %s, merge base %s\n' "$base" "${base_sha:0:9}" "${merge_base:0:9}"
+  printf '  fetch:           %s\n' "$fetch_note"
+  printf '  head sha:        %s\n' "$head_sha"
+  printf '  worktree:        %s\n' "$wt"
+  printf '  pr source:       local branch\n'
+  printf '  files changed:   %s\n' "$(jq '.files | length' "$view")"
+  printf '  prior comments:  0\n'
+  printf '  MODE:            branch-review\n'
+  echo "  source B model:  ${PRR_SOURCE_B_MODEL:-agent default (set PRR_SOURCE_B_MODEL to override)}"
+  echo "  source C model:  ${PRR_SOURCE_C_MODEL:-none set (C=<model> picks one, or set PRR_SOURCE_C_MODEL)}"
+  cat <<EOF
+artifacts:
+  view json:       $view
+  diff:            $diff_f
+  prior comments:  $comments
+EOF
+
+  # Linked ticket: the same ticket regex over the title and the body, plus a
+  # key at the start of the branch name or after a slash (ABC-123-add-widget
+  # and feature/ABC-123-add-widget both link ABC-123).
+  tickets="$({ printf '%s\n' "$title"; printf '%s\n' "$body"; } \
+    | grep -oE 'atlassian\.net/browse/[A-Z][A-Z0-9]+-[0-9]+|github\.com/[^/ ]+/[^/ ]+/issues/[0-9]+|^\[[A-Z][A-Z0-9]+-[0-9]+\]|^[A-Z][A-Z0-9]+-[0-9]+:' \
+    | sed -E 's#.*/browse/##; s#^\[##; s#\]$##; s#:$##' \
+    | awk '!seen[$0]++' || true)"
+  branch_ticket="$(printf '%s\n' "$branch_label" | grep -oE '(^|/)[A-Z][A-Z0-9]+-[0-9]+' | sed 's#^/##' | head -1 || true)"
+  tickets="$(printf '%s\n%s\n' "${tickets// /$'\n'}" "$branch_ticket" \
+    | sed '/^$/d' | awk '!seen[$0]++' | paste -sd' ' -)"
+  echo "linked ticket:     ${tickets:-none in the title, body or branch name}"
+  jira_keys="$(tr ' ' '\n' <<<"$tickets" | grep -E '^[A-Z][A-Z0-9]+-[0-9]+$' | head -3 | paste -sd' ' - || true)"
+  if [[ -n "$jira_keys" && -n "${JIRA_BASE_URL:-}" && -n "${JIRA_EMAIL:-}" && -n "${JIRA_API_TOKEN:-}" ]]; then
+    # shellcheck disable=SC2086 # one argument per key
+    python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jira-ticket.py" "$key" $jira_keys || true
+  fi
+
+  cat <<EOF
+branch-review context:
+  posting:         none; there is no PR. Report findings to the user only
+  ci:              not read; there is no PR
+EOF
+  if [[ -n "$(git -C "$toplevel" status --porcelain --untracked-files=no)" ]]; then
+    uncommitted="$(git -C "$toplevel" status --porcelain --untracked-files=no | wc -l | tr -d ' ')"
+    echo "  uncommitted:     $uncommitted file(s) changed and not committed; the review covers commits only"
+  fi
+  print_source_c_line
+
+  # Status-line marker, the same file PR mode writes; cleared by post-review.sh.
+  printf 'prr: branch-reviewing %s\n' "$branch_label" \
+    > "/tmp/prr-status-${CLAUDE_CODE_SESSION_ID:-nosession}" 2>/dev/null || true
+  exit 0
+fi
 
 arg="${1:?usage: setup-review.sh [--silent] <PR-url-or-number> [owner/repo]}"
 repo="${2:-}"
@@ -431,21 +654,7 @@ EOF
   # it attacks. Unset, it stays opt-in: a third pass costs about as much as
   # Source B. PRR_SELF_REVIEW_C=<model> is the old name; it still works when
   # the new one is unset.
-  self_c_on="$(printf '%s' "${PRR_SOURCE_C_SELF_REVIEW:-}" | tr '[:upper:]' '[:lower:]')"
-  legacy_c="${PRR_SELF_REVIEW_C:-}"
-  case "$legacy_c" in off|none|false|0) legacy_c="" ;; esac
-  self_c=""
-  case "$self_c_on" in
-    1|on|true|yes) self_c="${PRR_SOURCE_C_MODEL:-$legacy_c}" ;;
-    "")            self_c="$legacy_c" ;;
-  esac
-  if [[ -n "$self_c" ]]; then
-    echo "  source C:        on by default, model $self_c (noC to skip)"
-  elif [[ "$self_c_on" =~ ^(1|on|true|yes)$ ]]; then
-    echo "  source C:        opt-in (PRR_SOURCE_C_SELF_REVIEW is on, but PRR_SOURCE_C_MODEL is unset)"
-  else
-    echo "  source C:        opt-in (set PRR_SOURCE_C_SELF_REVIEW=on to run it on every self-review)"
-  fi
+  print_source_c_line
 fi
 
 # Two different reasons to send the team no Slack signal, and they turn out to

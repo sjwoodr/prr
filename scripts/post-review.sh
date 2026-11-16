@@ -58,6 +58,11 @@ marked="/tmp/pr-${number}-review.posted.json"
 silent_marker="/tmp/pr-${number}-silent"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Branch review: /tmp/pr-<K>-branch exists, so there is no PR: skip the gh
+# repo lookup below and defer any posting to the branch block further down.
+is_branch=0
+[[ -f "/tmp/pr-${number}-branch" ]] && is_branch=1
+
 # setup-review.sh records "send this review no outbound Slack signal" here, for
 # --silent and for self-review alike. Inheriting it means stealth survives the
 # gap between the two invocations without the skill having to remember a flag.
@@ -65,7 +70,9 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Resolve the repo now so both the cleanup-only path and the post path can
 # address the team's PR chat post (to clear the :eyes: marker, etc.).
-[[ -z "$repo" ]] && repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+# A branch review has no PR to look up and must never call gh.
+[[ -z "$repo" ]] && ((is_branch == 0)) \
+  && repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
 
 # Best-effort: drop the :eyes: "review in progress" marker setup-review.sh
 # added. No-op unless the Slack env vars are set or the post is found.
@@ -296,6 +303,21 @@ cleanup() {
     echo "cleanup verified: worktree gone, no /tmp/pr-${number}-* artifacts left"
   fi
 }
+
+# Branch review: no PR to post to and no GitHub, no Slack. A payload is
+# refused unread; with no payload, record the run and run the same cleanup a
+# PR cleanup-only run does, ending with the usual cleanup verified line.
+if ((is_branch)); then
+  if [[ -n "$payload" ]]; then
+    echo "error: branch review ${number} has no PR to post to; run post-review.sh ${number} with no payload to clean up" >&2
+    exit 2
+  fi
+  repo="local:$(sed -n '1p' "/tmp/pr-${number}-branch")"
+  echo "branch review: nothing to post; cleaning up"
+  log_run not-posted
+  cleanup
+  exit 0
+fi
 
 # No payload: cleanup-only mode (declined gate, self-review, re-review report).
 # Nothing gets posted, so clear the in-progress :eyes: and tear down.

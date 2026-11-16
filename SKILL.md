@@ -13,8 +13,10 @@ description: >-
   all. `/prr bg <PR>` runs even one review in its own fan-out pane so this
   session is not blocked. `/prr C <PR>` (or `C=<model>`) adds the opt-in
   Source C, a consequences pass, from a model of your choice (a Claude model or one via
-  Ollama). Use when the user runs /prr, asks to review a pull request, or provides
-  a PR URL or number to review.
+  Ollama). `/prr branch [<dir>]` reviews a local branch that has no PR yet,
+  report-only. Use when the user runs /prr, asks to review a pull request,
+  provides a PR URL or number to review, or asks to review a local branch or
+  worktree before opening a PR.
 ---
 
 <!--
@@ -31,6 +33,8 @@ The steps below explain each part; this is the order, and none is optional.
 
 1. `setup-review.sh [--silent] <PR>`. Read its `MODE:`, `linked ticket:` and
    `prior comments` lines, then the diff and the PR body in `/tmp/pr-<N>-view.json`.
+   A local branch with no PR starts with `setup-review.sh --branch` instead; see
+   **Branch review (no PR)** for what changes.
 2. Start Source B in the background (step 2): your subagent tool, or
    `scripts/source-b.sh --bg <N>` in a harness without one. Skip it only when
    every changed file is plain prose.* With `C` in the arguments, start
@@ -107,6 +111,11 @@ this file are agent types, not harness features.
   this PR. It skips the dual-source pass and only checks whether your prior
   findings were addressed by the commits pushed since the review. See the
   **Re-review** section at the end.
+
+**Branch review.** Not one of the three: you ask for it with `/prr branch
+[<dir>] [base=<ref>]`. It reviews the commits on a local git branch against a
+base, with no PR, no GitHub calls and nothing posted anywhere, report-only
+like a self-review. See **Branch review (no PR)** below.
 
 Honour the mode the setup script reports. To get a full review of a PR you
 already reviewed (a major rework, say), the user adds `full` to the
@@ -260,6 +269,41 @@ Throughout this workflow:
   (`pr-<N>-view.json`, `pr-<N>-diff.txt`, `pr-<N>-comments.json`, and the
   re-review extras), which is what the review consumes. The general "tee
   output to /tmp" habit does not apply to these two scripts.
+
+## Branch review (no PR)
+
+`/prr branch [<dir>] [base=<ref>]` reviews the commits on a local git branch,
+not a GitHub pull request. There is no PR to read comments on and nothing to
+post to; findings go to the user only. Strip `branch` from the front-door
+arguments, turn `base=<ref>` into `--base=<ref>`, and run:
+
+```
+~/.claude/skills/prr/scripts/setup-review.sh --branch <dir> [--base=<ref>]
+```
+
+`<dir>` is any directory inside a git work tree, default the current one. The
+output prints a branch review key `<K>`, which stands in for the PR number:
+use it wherever the steps below say `<N>`. It also sets `MODE:
+branch-review` and writes the usual `/tmp/pr-<K>-*` artifacts, so Sources B
+and C run against them unchanged. The diff runs from the merge base, so
+commits the base gained since the branch started are not in it. The "PR body"
+in `view.json` is every commit message on the branch, oldest first, and the
+`linked ticket:` line also reads a key in the branch name: check acceptance
+criteria from it exactly as step 1 says.
+
+Exit 3 means the branch has no commits ahead of the base: say so and stop, as
+nothing was created. Exit 2 is a usage or repository error, printed on stderr.
+
+Follow the **self-review** flow: Source B, Source C by the self-review rule
+(`C`, `C=<model>` and `noC` work as there), report-only, and the findings file
+`/tmp/prr-findings-<K>.md`, whose header names the directory, branch, base
+and head sha instead of a PR URL. Skip what needs a PR: the CI check runs,
+`--threads`, and the moved-head `gh pr view`; instead compare
+`git -C <dir> rev-parse HEAD` with line 2 of `/tmp/pr-<K>-branch` before
+writing the report, and re-run setup if they differ. Uncommitted changes are
+not reviewed; setup reports them. Finish with `post-review.sh <K>` with no
+payload, which only cleans up and prints `cleanup verified`; it refuses a
+payload. Fan-out (`bg`) is not supported for a branch review.
 
 ## 0. Fan-out: several PRs, or one in the background (optional)
 

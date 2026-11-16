@@ -212,6 +212,10 @@ With a full PR URL, from any directory:
 
 Or, from inside the PR's own repository, just `/prr 583`.
 
+No PR yet? `/prr branch` reviews the branch checked out in the current
+directory, `/prr branch ~/work/myrepo base=develop` another one against a base
+you name. See [Branch review mode](#branch-review-mode).
+
 ## The workflow
 
 | Step | What happens |
@@ -720,6 +724,35 @@ cleanup removes `/tmp/pr-<PR>-*`, and this is `prr-`-prefixed, the same trick
 `/tmp/prr-fanout-<PR>.result` uses. Nothing ever deletes it for you, so clear
 out old ones yourself if they pile up.
 
+## Branch review mode
+
+`/prr branch [<dir>] [base=<ref>]` reviews the commits on a local git branch
+that has no PR yet: the same full pass as a self-review, report-only, with no
+GitHub or Slack calls. `<dir>` is any directory inside the work tree (default
+the current one), so a linked worktree works too.
+
+- **Base.** `base=<ref>` if you give one. Otherwise setup fetches `origin`
+  (best-effort; it says whether that worked) and uses the first of
+  `origin/HEAD`, `origin/main`, `origin/master`, `main`, `master` that exists.
+  The diff runs from the merge base, so commits the base gained after the
+  branch started are not in it.
+- **What is reviewed.** Committed work only, at the branch head, in a detached
+  worktree like a PR's. Uncommitted changes are reported, not reviewed. The
+  description the review checks is the branch's commit messages, and a ticket
+  key in the branch name (`ABC-123-add-widget`, `feature/ABC-123-x`) counts as
+  the linked ticket.
+- **The key.** A number in the 9000000 range, derived from the repository path
+  and branch name, stands in for the PR number, so every `/tmp/pr-<N>-*`
+  artifact, the Source B and C runners and the clock work unchanged. The same
+  branch always gets the same key. The report is `/tmp/prr-findings-<key>.md`.
+- **Nothing to post.** `post-review.sh <key>` only cleans up, and refuses a
+  payload. There is no CI to read and no thread to re-check; fan-out (`bg`) is
+  not supported.
+
+A branch with no commits ahead of the base exits 3 and creates nothing. Under
+the Claude Code sandbox, setup needs the same unsandboxed `git worktree add`
+as a PR review run from inside its repo.
+
 ## Silent (stealth) mode
 
 ```
@@ -848,10 +881,11 @@ chat reaction, this is fully opt-in and off unless you add one line to your
 `statusLine` command and, while a review is in progress, prints the
 `prr: reviewing #<PR>` line `setup-review.sh` leaves in `/tmp` (cleared by
 `post-review.sh`, on both the posted and declined paths). The verb tracks the
-mode, so the three are distinguishable at a glance once the setup output has
+mode, so they are distinguishable at a glance once the setup output has
 scrolled away: `prr: reviewing #<PR>` for a full pass, `prr: re-reviewing #<PR>`
-for an incremental one, and `prr: self-reviewing #<PR>` for your own PR (which
-posts nothing back). It is keyed per
+for an incremental one, `prr: self-reviewing #<PR>` for your own PR (which
+posts nothing back), and `prr: branch-reviewing <branch>` for a branch with no
+PR. It is keyed per
 session, so parallel fan-out panes each show their own PR. When idle it prints
 `~/path (branch) [<model>] <ctx>` instead, e.g.
 `~/src/platform (main) [Opus 5] 123k/1M`. The model comes from the status blob's
@@ -1135,7 +1169,7 @@ prr/
 ├── README.md             # this file
 ├── LICENSE               # MIT license
 └── scripts/
-    ├── setup-review.sh   # worktree + artifacts + full/self/re-review detection
+    ├── setup-review.sh   # worktree + artifacts + full/self/re-review detection; --branch for a local branch
     ├── post-review.sh    # submit the review and clean up
     ├── source-b-clock.sh # bounds how long the gate waits for Source B (and C)
     ├── source-b.sh       # Source B in an outside harness, for harnesses with no subagent tool
