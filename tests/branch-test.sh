@@ -10,6 +10,8 @@ set -u
 # An inherited identity overrides the throwaway repo's user.name and would
 # change the author the view checks.
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+# post-review.sh logs every run for prrstat; a test run is not a review.
+export PRR_RUN_LOG=off
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 setup="$root/scripts/setup-review.sh"
