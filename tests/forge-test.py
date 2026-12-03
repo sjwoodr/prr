@@ -132,6 +132,19 @@ expect("error status -> failed check", "failure", fg.status_to_check_run({"conte
 expect("pending status -> running check", ("in_progress", None),
        tuple(fg.status_to_check_run({"context": "ci", "status": "pending"})[k] for k in ("status", "conclusion")))
 
+# --- what review-watch reads (prr-auto) ----------------------------------------
+lr = fg.latest_per_reviewer(rv(fr(1, "COMMENT", "a", "2026-01-01T00:00:00Z"),
+                               fr(2, "APPROVED", "a", "2026-01-02T00:00:00Z"),
+                               fr(3, "REQUEST_CHANGES", "b", "2026-01-01T12:00:00Z")))
+expect("latestReviews: each reviewer's newest", {"a": "APPROVED", "b": "CHANGES_REQUESTED"},
+       {r["user"]["login"]: r["state"] for r in lr})
+expect("rollup item from a failed status", ("StatusContext", "ci", "FAILURE"),
+       tuple(fg.status_to_rollup({"context": "ci", "status": "failure"})[k] for k in ("__typename", "context", "state")))
+expect("rollup: warning reads as NEUTRAL", "NEUTRAL", fg.status_to_rollup({"status": "warning"})["state"])
+expect("changed file: deleted -> removed", "removed", fg.file_to_gh({"filename": "x", "status": "deleted"})["status"])
+expect("changed file: changed -> modified", "modified", fg.file_to_gh({"filename": "x", "status": "changed"})["status"])
+expect("user: full_name -> name", {"login": "ann", "name": "Ann Lee"}, fg.gh_user({"login": "ann", "full_name": "Ann Lee"}))
+
 # --- hosts -------------------------------------------------------------------------
 expect("listed hosts are trimmed and lowercased", ["git.example.com", "other.example"],
        fg.listed_hosts({"PRR_FORGEJO_HOSTS": " Git.Example.com, other.example ,"}))

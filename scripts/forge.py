@@ -121,7 +121,33 @@ EVENT = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "REQUEST_CHANGES", "COMMENT":
 
 
 def gh_user(u):
-    return {"login": (u or {}).get("login", "")}
+    u = u or {}
+    return {"login": u.get("login", ""), "name": u.get("full_name") or ""}
+
+
+def latest_per_reviewer(reviews):
+    """gh's latestReviews: each reviewer's newest review."""
+    latest = {}
+    for r in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
+        latest[r["user"]["login"]] = r
+    return list(latest.values())
+
+
+def status_to_rollup(s):
+    """A commit status as an item of gh's statusCheckRollup (a StatusContext)."""
+    state = {"success": "SUCCESS", "failure": "FAILURE", "error": "ERROR",
+             "pending": "PENDING", "warning": "NEUTRAL"}.get(s.get("status"), "PENDING")
+    return {"__typename": "StatusContext", "context": s.get("context"), "state": state,
+            "targetUrl": s.get("target_url")}
+
+
+FILE_STATUS = {"added": "added", "deleted": "removed", "removed": "removed",
+               "changed": "modified", "modified": "modified", "renamed": "renamed", "copied": "copied"}
+
+
+def file_to_gh(f):
+    """A changed file (pulls/N/files) with GitHub's status names."""
+    return dict(f, status=FILE_STATUS.get(f.get("status"), f.get("status")))
 
 
 def review_to_gh(r):
@@ -310,7 +336,16 @@ class Gh:
                 else:
                     out[f] = [{"author": r["user"], "state": r["state"], "body": r["body"],
                                "submittedAt": r["submitted_at"], "commit": {"oid": r["commit_id"]}}
-                              for r in reviews]
+                              for r in (latest_per_reviewer(reviews) if f == "latestReviews" else reviews)]
+            elif f == "statusCheckRollup":
+                latest = {}
+                for s in self.f.get_all(f"repos/{repo}/commits/{pr['head']['sha']}/statuses"):
+                    latest.setdefault(s.get("context"), s)  # newest first: keep each context's latest
+                out[f] = [status_to_rollup(s) for s in latest.values()]
+            elif f == "commits":
+                out[f] = [{"oid": c.get("sha"),
+                           "committedDate": ((c.get("commit") or {}).get("committer") or {}).get("date") or c.get("created")}
+                          for c in self.f.get_all(f"repos/{repo}/pulls/{int(n)}/commits")]
             elif f == "files":
                 out[f] = [{"path": x.get("filename"), "additions": x.get("additions"),
                            "deletions": x.get("deletions")}
@@ -340,8 +375,15 @@ class Gh:
         posted = self.f.get(f"repos/{repo}/pulls/{int(n)}/reviews/{review['id']}/comments") or [{}]
         return {"id": posted[0].get("id"), "in_reply_to_id": root, "html_url": posted[0].get("html_url")}
 
-    def api(self, path, method="GET", body=None):
+    def api(self, path, method="GET", body=None, paginate=False, raw=False):
         path = path.lstrip("/")
+        # GitHub's raw file contents (Accept: application/vnd.github.raw).
+        m = re.match(r"^repos/([^/]+/[^/]+)/contents/(.+)$", path)
+        if m and method == "GET" and raw:
+            return RawText(self.f.request("GET", f"repos/{m.group(1)}/raw/{m.group(2)}", raw=True))
+        m = re.match(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/files$", path)
+        if m and method == "GET":
+            return [file_to_gh(f) for f in self.f.get_all(path)]
         m = re.match(r"^repos/([^/]+/[^/]+)/pulls/(\d+)/(comments|reviews)$", path)
         if m and method == "GET":
             repo, n, what = m.groups()
@@ -362,13 +404,20 @@ class Gh:
         if path == "user" and method == "GET":
             return {"login": self.f.get("user")["login"]}
         if method == "GET":
-            return self.f.get(path)
+            return self.f.get_all(path) if paginate else self.f.get(path)
         return self.f.request(method, path, body)
+
+
+class RawText(str):
+    """A non-JSON answer (file contents), written out as it is."""
 
 
 # --- command line ---------------------------------------------------------------
 
 def emit(value, jq_expr=None, slurp=False):
+    if isinstance(value, RawText):
+        sys.stdout.write(value)
+        return
     if slurp:
         value = [value]
     text = json.dumps(value)
@@ -425,14 +474,16 @@ def main(argv):
         slurp = take(args, "--slurp", flag=True)
         method = (take(args, "--method", "-X") or "GET").upper()
         input_file = take(args, "--input")
-        while take(args, "-H", "--header"):
-            pass
+        headers = []
+        while (h := take(args, "-H", "--header")):
+            headers.append(h)
+        raw = any(h.lower().replace(" ", "") == "accept:application/vnd.github.raw" for h in headers)
         if len(args) != 1:
             raise ForgeError(f"api: expected one path, got {args}")
         body = None
         if input_file:
             body = json.load(sys.stdin if input_file == "-" else open(input_file))
-        result = gh.api(args[0], method, body)
+        result = gh.api(args[0], method, body, paginate=paginate, raw=raw)
         emit(result, jq_expr, slurp=slurp and paginate)
     elif args[:2] == ["pr", "view"]:
         args = args[2:]
@@ -449,11 +500,15 @@ def main(argv):
         args = args[2:]
         repo = take(args, "--repo", "-R") or origin_repo(host)
         head = take(args, "--head")
+        author = take(args, "--author", "-A")
+        if author == "@me":
+            author = forge.get("user")["login"]
         state = (take(args, "--state") or "open").lower()
         limit = int(take(args, "--limit", "-L") or 30)
         fields = [f for f in (take(args, "--json") or "number").split(",") if f]
         prs = [p for p in forge.get_all(f"repos/{repo}/pulls?state={state if state != 'merged' else 'closed'}")
-               if (not head or p["head"]["ref"] == head) and (state != "merged" or p.get("merged"))][:limit]
+               if (not head or p["head"]["ref"] == head) and (state != "merged" or p.get("merged"))
+               and (not author or (p.get("user") or {}).get("login") == author)][:limit]
         out = []
         for p in prs:
             gh._pr[(repo, p["number"])] = p
