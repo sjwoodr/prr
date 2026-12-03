@@ -201,6 +201,18 @@ Notes:
   the sandbox (`x509: OSStatus -26276`), a known Claude Code issue. The
   agent's own `gh` calls then get retried outside the sandbox, approved by
   your allow-list, a prompt, or the auto-mode classifier.
+- **Forgejo / Gitea** ([below](#forgejo--gitea-opt-in-prr_forgejo_hosts)):
+  set `PRR_FORGEJO_HOSTS` in the settings' `env`, not only in your shell
+  profile. A session started without it gets `PRR_FORGEJO_HOSTS=...` written
+  in front of the script, and an excluded command matches only when the
+  script comes first, so the run stays sandboxed and cannot reach the forge.
+  Also add the forge's host to `sandbox.network.allowedDomains`: the
+  agent's own `scripts/forge-gh` calls run sandboxed, as its `gh` calls do.
+
+  ```bash
+  jq '.env.PRR_FORGEJO_HOSTS = "git.example.com"
+      | .sandbox.network.allowedDomains += ["git.example.com"]' ~/.claude/settings.json
+  ```
 
 ## Using it
 
