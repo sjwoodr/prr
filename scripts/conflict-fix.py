@@ -187,6 +187,10 @@ def run(number, repo, wt, tmp="/tmp"):
         v["code"], v["reason"] = code, reason
         return v
 
+    # Forgejo/Gitea (PRR_FORGEJO_HOSTS): the checks below read GitHub's issue
+    # timeline and check-runs, so the conflict-fix path is GitHub-only for now.
+    if os.path.exists(os.path.join(tmp, f"pr-{number}-forge")):
+        return stop("forgejo", "conflict-fix re-approval is not supported on Forgejo/Gitea yet")
     if prior.get("state") != "DISMISSED":
         return stop("not-dismissed", f"your last review is {str(prior.get('state')).lower()}, not a dismissed approval")
     pages = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/timeline")

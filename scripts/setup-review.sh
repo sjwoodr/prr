@@ -284,12 +284,28 @@ fi
 arg="${1:?usage: setup-review.sh [--silent] <PR-url-or-number> [owner/repo]}"
 repo="${2:-}"
 
-# Accept a full GitHub PR URL or a bare number.
+# Forgejo / Gitea, opt-in through PRR_FORGEJO_HOSTS (scripts/forge-env.sh).
+# With it unset, sourcing this only defines gh() as a pass-through to gh.
+# shellcheck source=forge-env.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/forge-env.sh"
+unset PRR_FORGE_HOST
+prr_url_host="" prr_url_repo="" prr_url_number=""  # set by prr_forge_parse_url
+
+# Accept a full GitHub PR URL, a PR URL on a PRR_FORGEJO_HOSTS host, or a bare
+# number.
 if [[ "$arg" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+) ]]; then
   repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
   number="${BASH_REMATCH[3]}"
+elif prr_forge_parse_url "$arg"; then
+  repo="$prr_url_repo"
+  number="$prr_url_number"
+  export PRR_FORGE_HOST="$prr_url_host"
 elif [[ "$arg" =~ ^[0-9]+$ ]]; then
   number="$arg"
+  # A bare number inside a clone whose origin is a listed Forgejo/Gitea host.
+  if forge_host="$(prr_forge_origin_host)"; then
+    export PRR_FORGE_HOST="$forge_host"
+  fi
 else
   echo "error: '$arg' is neither a PR URL nor a number" >&2
   exit 2
@@ -310,6 +326,15 @@ if [[ -z "$repo" ]]; then
     exit 2
   fi
   repo="$current_repo"
+fi
+
+# Record the PR's backend for post-review.sh, conflict-fix.py and the later
+# steps, so they all talk to the same forge for this PR.
+if [[ -n "${PRR_FORGE_HOST:-}" ]]; then
+  printf '%s %s\n' "$PRR_FORGE_HOST" "$repo" > "/tmp/pr-${number}-forge"
+  echo "backend: Forgejo/Gitea at $PRR_FORGE_HOST (scripts/forge.py stands in for gh)"
+else
+  rm -f "/tmp/pr-${number}-forge"
 fi
 
 if ((threads)); then
@@ -428,10 +453,17 @@ if [[ -n "$current_repo" && "$current_repo" == "$repo" ]]; then
 else
   pr_source="standalone (no local clone of $repo)"
   git init -q "$wt"
-  git -C "$wt" remote add origin "https://github.com/${repo}.git"
-  # Authenticate HTTPS fetches via gh's token so private repos work even
-  # without a prior `gh auth setup-git`.
-  fetch=(git -C "$wt" -c "credential.helper=!gh auth git-credential" fetch -q origin)
+  if [[ -n "${PRR_FORGE_HOST:-}" ]]; then
+    # Forgejo/Gitea: forge.py answers git's credential request with the same
+    # token it uses for the API.
+    git -C "$wt" remote add origin "https://${PRR_FORGE_HOST}/${repo}.git"
+    fetch=(git -C "$wt" -c "credential.helper=!python3 '$prr_forge_py' auth git-credential" fetch -q origin)
+  else
+    git -C "$wt" remote add origin "https://github.com/${repo}.git"
+    # Authenticate HTTPS fetches via gh's token so private repos work even
+    # without a prior `gh auth setup-git`.
+    fetch=(git -C "$wt" -c "credential.helper=!gh auth git-credential" fetch -q origin)
+  fi
   # Shallow: a review needs the PR's file tree, not the repo's whole
   # history. --depth 1 keeps even a large monorepo checkout small.
   depth=(--depth 1)

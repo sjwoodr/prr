@@ -16,6 +16,8 @@
 prnum() {
   if [[ "$1" =~ ^https://github\.com/[^/]+/[^/]+/pull/([0-9]+) ]]; then
     echo "${BASH_REMATCH[1]}"
+  elif [[ -n "${PRR_FORGEJO_HOSTS:-}" && "$1" =~ ^https://[^/]+/[^/]+/[^/]+/pulls/([0-9]+) ]]; then
+    echo "${BASH_REMATCH[1]}"  # Forgejo/Gitea; setup-review.sh checks the host
   elif [[ "$1" =~ ^[0-9]+$ ]]; then
     echo "$1"
   else

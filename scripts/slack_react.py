@@ -73,7 +73,8 @@ def _api(method, token, params=None, post=False):
 
 def _pr_pattern(repo, number):
     # The PR url path, repo-qualified, number not followed by another digit.
-    return re.compile(rf"/{re.escape(repo)}/pull/{number}(?!\d)")
+    # /pulls/ is the Forgejo/Gitea form (PRR_FORGEJO_HOSTS).
+    return re.compile(rf"/{re.escape(repo)}/pulls?/{number}(?!\d)")
 
 
 def _find_post(token, channel, repo, number):
@@ -97,8 +98,11 @@ def _find_post(token, channel, repo, number):
 
 
 def _pr_count(text):
-    """Distinct GitHub PRs a message links."""
-    return len(set(re.findall(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", text)))
+    """Distinct PRs a message links: GitHub's, and those on PRR_FORGEJO_HOSTS."""
+    found = set(re.findall(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", text))
+    for host in filter(None, (h.strip() for h in os.environ.get("PRR_FORGEJO_HOSTS", "").split(","))):
+        found |= set(re.findall(rf"{re.escape(host)}/([\w.-]+/[\w.-]+)/pulls/(\d+)", text, re.I))
+    return len(found)
 
 
 def _label(text, repo, number):

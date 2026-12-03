@@ -144,7 +144,14 @@ PR_TTL=60
 pr_badge() {
   case "${PRR_STATUSLINE_PR:-1}" in 0|false|no|off) return 0 ;; esac
   case "${branch:-}" in ''|HEAD|main|master) return 0 ;; esac
-  command -v gh >/dev/null 2>&1 || return 0
+  # Forgejo/Gitea (PRR_FORGEJO_HOSTS): a clone whose origin is a listed host
+  # asks scripts/forge.py instead of gh.
+  local fh=""
+  # shellcheck source=forge-env.sh disable=SC1091
+  if [ -n "${PRR_FORGEJO_HOSTS:-}" ] && . "$(dirname "${BASH_SOURCE[0]}")/forge-env.sh" 2>/dev/null; then
+    fh="$(cd "$cwd" 2>/dev/null && prr_forge_origin_host)" || fh=""
+  fi
+  [ -n "$fh" ] || command -v gh >/dev/null 2>&1 || return 0
   local top key cache now age
   top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || return 0
   key="$(printf '%s|%s' "$top" "$branch" | cksum | cut -d' ' -f1)"
@@ -153,7 +160,7 @@ pr_badge() {
   age="$PR_TTL"
   [ -f "$cache" ] && age=$(( now - $(stat -c %Y "$cache" 2>/dev/null || stat -f %m "$cache" 2>/dev/null || echo 0) ))
   if [ "$age" -ge "$PR_TTL" ] && mkdir "$cache.lock" 2>/dev/null; then
-    ( r="$(cd "$top" && gh pr list --head "$branch" --state open --limit 1 \
+    ( r="$(cd "$top" && PRR_FORGE_HOST="$fh" gh pr list --head "$branch" --state open --limit 1 \
           --json number,isDraft,reviewDecision \
           --jq '.[0] | select(.) | "\(.number) \(if .isDraft then "DRAFT" else (.reviewDecision // "") end)"' 2>/dev/null)" \
         && printf '%s\n' "$r" > "$cache.tmp" && mv "$cache.tmp" "$cache" \

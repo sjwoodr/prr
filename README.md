@@ -1112,12 +1112,49 @@ skill (the review's own thinking is the script's `--think-budget`), so set
 `"defaultProvider": "ollama"` and `"defaultModel"`. Shift+Tab changes the level
 in a session.
 
+## Forgejo / Gitea (opt-in, `PRR_FORGEJO_HOSTS`)
+
+prr reviews GitHub PRs through `gh`. To also review PRs on a Forgejo or Gitea
+server, list its host:
+
+```bash
+export PRR_FORGEJO_HOSTS=git.example.com   # comma-separated for several
+```
+
+A PR on a listed host, given as `https://git.example.com/<owner>/<repo>/pulls/<N>`
+or as a bare number inside a clone whose `origin` is on that host, then goes
+through `scripts/forge.py` instead of `gh`. Everything else still goes to `gh`,
+and with the variable unset prr behaves exactly as before.
+
+`forge.py` answers the `gh` calls prr makes, in `gh`'s shapes, so the rest of
+the workflow (the review passes, the approval gate, the payload checks) does
+not change. It authenticates with `PRR_FORGEJO_TOKEN`, or with the token of
+your [`tea`](https://gitea.com/gitea/tea) login for that host. It needs
+`python3` and `jq`; `gh` is not needed for those PRs.
+
+Differences from GitHub, all forced by the API:
+
+- **Threads:** the API has no reply-to, so a reply is posted as a comment on
+  the same path, side and line, which the forge shows as one conversation;
+  comments read back are grouped into threads the same way.
+- **CI** is read from commit statuses (no check runs).
+- **Drafts** are PRs whose title starts with `WIP:`.
+- **R0, re-approving a conflict fix,** reads GitHub's issue timeline and is not
+  available: it reports the PR ineligible and the review runs as usual.
+- **No 422 on a moved head:** Forgejo accepts a review against an older
+  commit, so the pre-flight head check in `post-review.sh` is the only guard.
+  It runs before every post.
+
+Tested against Forgejo 17. Gitea serves the same API and is expected to work,
+but is untested.
+
 ## Requirements
 
 - **Claude Code**, or **Cursor** (2.4+) — `prr` uses the portable `SKILL.md`
   format both support (see [Cursor](#cursor) above for the sub-agent caveat)
 - **GitHub CLI (`gh`)**, authenticated against an account with access to the
-  repo
+  repo (for Forgejo/Gitea PRs instead: `python3`, `jq`, and a `tea` login or
+  `PRR_FORGEJO_TOKEN`; see [Forgejo / Gitea](#forgejo--gitea-opt-in-prr_forgejo_hosts))
 - **ripgrep (`rg`)** — recommended for code search; the skill falls back to
   `grep` if it is not installed
 - A full PR URL works from **any directory** — the skill fetches the PR from
@@ -1179,6 +1216,9 @@ prr/
     ├── pass-common.sh    # shared read-only runner (pi, opencode, codex) for source-b.sh and source-c.sh
     ├── check-payload.py  # the rules post-review.sh enforces before posting
     ├── conflict-fix.py   # opt-in: evidence for re-approving a merge-conflict fix
+    ├── forge.py          # opt-in: Forgejo/Gitea backend, answers prr's gh calls (PRR_FORGEJO_HOSTS)
+    ├── forge-env.sh      # opt-in: routes gh to forge.py for listed hosts, sourced by the scripts
+    ├── forge-gh          # opt-in: forge.py for one PR, for the gh commands SKILL.md runs by hand
     ├── base-drift.py     # re-review: paths a base merge changed that the PR mentions
     ├── jira-ticket.py    # linked Jira ticket over REST, 30 s limit (JIRA_BASE_URL/EMAIL/API_TOKEN)
     ├── prr-statusline.sh # optional: Claude Code status line (opt-in via settings.json)

@@ -209,6 +209,18 @@ Throughout this workflow:
 - **GitHub access goes through `gh`.** Always. The bundled scripts already
   do; any ad hoc GitHub call in the manual steps (PR data, review state,
   comment threads) must use `gh` too — never raw `curl` against the API.
+- **Forgejo/Gitea PRs go through `scripts/forge-gh <N>`** — opt-in, and only
+  when `setup-review.sh` printed `backend: Forgejo/Gitea at <host>` (the PR's
+  host is listed in `PRR_FORGEJO_HOSTS`). Wherever a step gives a `gh`
+  command to run yourself (the check runs below, the head re-check in step
+  1), run `<skill dir>/scripts/forge-gh <N>` followed by the same `gh`
+  arguments. It answers in `gh`'s shapes, so the `--jq` expressions work
+  unchanged, and the `/tmp/pr-<N>-*.json` artifacts are in GitHub's shape
+  too. What differs there: replies in a comment thread are grouped by path,
+  side and line (the API has no reply-to), CI is commit statuses, a draft is
+  a `WIP:` title, and R0 (conflict-fix re-approval) is not available: it
+  reports the PR ineligible. PR URLs look like
+  `https://<host>/<owner>/<repo>/pulls/<N>`.
 - **Search the worktree with `rg` (ripgrep).** Use `rg` for every code
   search in steps 2-4. If `rg` is not installed, fall back to `grep -rn` —
   scope it to the relevant files or directories and exclude `.git`

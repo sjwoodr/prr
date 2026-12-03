@@ -43,11 +43,26 @@ arg="${1:?usage: post-review.sh [--silent] <PR-url-or-number> [payload.json] [ow
 payload="${2:-}"
 repo="${3:-}"
 
+# Forgejo / Gitea, opt-in through PRR_FORGEJO_HOSTS (scripts/forge-env.sh).
+# With it unset, sourcing this only defines gh() as a pass-through to gh.
+# shellcheck source=forge-env.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/forge-env.sh"
+unset PRR_FORGE_HOST
+prr_url_host="" prr_url_repo="" prr_url_number=""  # set by prr_forge_parse_url
+
 if [[ "$arg" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+) ]]; then
   repo="${repo:-${BASH_REMATCH[1]}/${BASH_REMATCH[2]}}"
   number="${BASH_REMATCH[3]}"
+elif prr_forge_parse_url "$arg"; then
+  repo="${repo:-$prr_url_repo}"
+  number="$prr_url_number"
+  export PRR_FORGE_HOST="$prr_url_host"
 elif [[ "$arg" =~ ^[0-9]+$ ]]; then
   number="$arg"
+  # The backend setup-review.sh recorded for this PR, if it was a Forgejo one.
+  if prr_forge_load "$number"; then
+    repo="${repo:-$prr_marker_repo}"
+  fi
 else
   echo "error: '$arg' is neither a PR URL nor a number" >&2
   exit 2

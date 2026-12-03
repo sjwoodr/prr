@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# forge-gh <PR number> <gh arguments...>
+#
+# Run one of the gh commands SKILL.md asks for, for a Forgejo/Gitea PR, through
+# scripts/forge.py with the backend setup-review.sh recorded for that PR
+# (/tmp/pr-<N>-forge). Same arguments and same output shape as gh, e.g.
+#
+#   scripts/forge-gh 42 pr view 42 --repo owner/repo --json headRefOid --jq .headRefOid
+#
+# Only for PRs on a host listed in PRR_FORGEJO_HOSTS; GitHub PRs use gh as before.
+#
+# Author: Steve Woodruff (@sjwoodr)
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+n="${1:?usage: forge-gh <PR number> <gh arguments...>}"
+shift
+# shellcheck source=forge-env.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/forge-env.sh"
+if ! prr_forge_load "$n"; then
+  echo "forge-gh: no Forgejo/Gitea backend recorded for PR $n; run setup-review.sh first, with PRR_FORGEJO_HOSTS set" >&2
+  exit 2
+fi
+# shellcheck disable=SC2154  # set by forge-env.sh
+exec python3 "$prr_forge_py" "$@"
