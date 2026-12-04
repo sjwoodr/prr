@@ -120,10 +120,10 @@ def warn(msg):
     print(f"prrstat: {msg}", file=sys.stderr)
 
 
-def tea_hosts(path=os.path.expanduser("~/.config/tea/config.yml")):
+def tea_hosts(path=None):
     """Hosts of the tea logins (the `url:` keys in tea's own file)."""
     try:
-        text = open(path).read()
+        text = open(path or forge.tea_config()).read()
     except OSError:
         return []
     urls = re.findall(r"^\s*url:\s*(\S+)", text, re.M)

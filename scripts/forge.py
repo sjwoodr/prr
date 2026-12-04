@@ -29,7 +29,7 @@ GitHub's, the answer is translated:
   CHANGES_REQUESTED); review requests are not reviews and are left out.
 - check-runs come from commit statuses.
 
-Auth: PRR_FORGEJO_TOKEN, or the token of the tea login (~/.config/tea/config.yml)
+Auth: PRR_FORGEJO_TOKEN, or the token of the tea login (tea's config.yml, see tea_config)
 whose URL has this host. The token goes in a request header, never argv.
 
 Author: Steve Woodruff (@sjwoodr)
@@ -57,11 +57,23 @@ def listed_hosts(env=os.environ):
     return [h.strip().lower() for h in env.get("PRR_FORGEJO_HOSTS", "").split(",") if h.strip()]
 
 
-def tea_token(host, path=os.path.expanduser("~/.config/tea/config.yml")):
+def tea_config():
+    """tea's config file: $XDG_CONFIG_HOME, then macOS's Application Support
+    (where tea's xdg library puts it there), then ~/.config."""
+    home = os.path.expanduser("~")
+    paths = [os.path.join(d, "tea", "config.yml") for d in (
+        os.environ.get("XDG_CONFIG_HOME") or "",
+        os.path.join(home, "Library", "Application Support"),
+        os.path.join(home, ".config"),
+    ) if d]
+    return next((p for p in paths if os.path.isfile(p)), paths[-1])
+
+
+def tea_token(host, path=None):
     """Token of the tea login for this host. A small reader for tea's own file:
     a `logins:` list of `- name: ...` blocks with `url:` and `token:` keys."""
     try:
-        text = open(path).read()
+        text = open(path or tea_config()).read()
     except OSError:
         return None
     for block in re.split(r"\n\s*-\s+(?=name:)", text):
@@ -133,10 +145,22 @@ def latest_per_reviewer(reviews):
     return list(latest.values())
 
 
+def latest_statuses(statuses):
+    """Each context's latest status. By id, not list order: the forge lists
+    newest first by time, and statuses posted in the same second come in any
+    order (a job's pending after its success)."""
+    latest = {}
+    for s in statuses:
+        c = s.get("context")
+        if c not in latest or s.get("id", 0) > latest[c].get("id", 0):
+            latest[c] = s
+    return list(latest.values())
+
+
 def status_to_rollup(s):
     """A commit status as an item of gh's statusCheckRollup (a StatusContext)."""
     state = {"success": "SUCCESS", "failure": "FAILURE", "error": "ERROR",
-             "pending": "PENDING", "warning": "NEUTRAL"}.get(s.get("status"), "PENDING")
+             "pending": "PENDING", "warning": "NEUTRAL", "skipped": "SKIPPED"}.get(s.get("status"), "PENDING")
     return {"__typename": "StatusContext", "context": s.get("context"), "state": state,
             "targetUrl": s.get("target_url")}
 
@@ -241,7 +265,8 @@ def review_decision(reviews, required=1):
 
 def status_to_check_run(s):
     state = s.get("status")
-    concl = {"success": "success", "failure": "failure", "error": "failure", "warning": "neutral"}.get(state)
+    concl = {"success": "success", "failure": "failure", "error": "failure", "warning": "neutral",
+             "skipped": "skipped"}.get(state)
     return {"name": s.get("context"), "status": "completed" if concl else "in_progress",
             "conclusion": concl, "details_url": s.get("target_url")}
 
@@ -338,10 +363,8 @@ class Gh:
                                "submittedAt": r["submitted_at"], "commit": {"oid": r["commit_id"]}}
                               for r in (latest_per_reviewer(reviews) if f == "latestReviews" else reviews)]
             elif f == "statusCheckRollup":
-                latest = {}
-                for s in self.f.get_all(f"repos/{repo}/commits/{pr['head']['sha']}/statuses"):
-                    latest.setdefault(s.get("context"), s)  # newest first: keep each context's latest
-                out[f] = [status_to_rollup(s) for s in latest.values()]
+                statuses = self.f.get_all(f"repos/{repo}/commits/{pr['head']['sha']}/statuses")
+                out[f] = [status_to_rollup(s) for s in latest_statuses(statuses)]
             elif f == "commits":
                 out[f] = [{"oid": c.get("sha"),
                            "committedDate": ((c.get("commit") or {}).get("committer") or {}).get("date") or c.get("created")}
@@ -396,10 +419,7 @@ class Gh:
         m = re.match(r"^repos/([^/]+/[^/]+)/commits/([^/]+)/check-runs$", path)
         if m and method == "GET":
             statuses = self.f.get_all(f"repos/{m.group(1)}/commits/{m.group(2)}/statuses")
-            latest = {}
-            for s in statuses:  # newest first; keep each context's latest
-                latest.setdefault(s.get("context"), s)
-            runs = [status_to_check_run(s) for s in latest.values()]
+            runs = [status_to_check_run(s) for s in latest_statuses(statuses)]
             return {"total_count": len(runs), "check_runs": runs}
         if path == "user" and method == "GET":
             return {"login": self.f.get("user")["login"]}
