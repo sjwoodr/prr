@@ -253,7 +253,7 @@ Claude Code v2.1.208 or later. What you are offered depends on the verdict:
 | `APPROVE` | approve as recommended / approve with no nits / comment only, no approval |
 | `REQUEST_CHANGES` | request changes as recommended / comment only, do not block |
 | `COMMENT` | post the comment review / change to APPROVE / change to REQUEST_CHANGES |
-| Re-review | the same, plus **report only** (post nothing), since posting nothing is a normal re-review outcome |
+| Re-review | the same, plus **report only** (post nothing), since posting nothing is a normal re-review outcome; a second question decides the threads of fixed findings: reply and resolve / reply only / leave them |
 
 The tool appends two choices of its own below a separator: **Chat about this**
 and **Type something**. Either one posts nothing — you discuss first, and the
@@ -630,6 +630,13 @@ your earlier prr review and switches to an **incremental re-review**:
   counts or was dismissed.
 - It proposes an updated verdict (e.g. APPROVE once every blocker is
   resolved).
+- For each finding that is fixed or no longer applies, it drafts a short
+  reply for that finding's thread saying what settled it. The gate asks
+  separately what to do with them: **reply and resolve** (the default),
+  **reply only**, or **leave the threads** (the review summary carries the
+  status, as before). GitHub threads are resolved through GraphQL; the
+  Forgejo/Gitea API cannot resolve a conversation, so there prr posts the
+  replies and prints a link to each thread to resolve by hand.
 - When the commits since your review add scope you never reviewed, it
   recommends **Full review now** at the gate, which runs the full review in
   the same session (nothing is posted first) instead of signing off on code

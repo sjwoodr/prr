@@ -553,7 +553,7 @@ if [[ -n "$prior" ]]; then
   # The inline comments belonging to that review are the prior findings.
   findings="$(jq --argjson rid "$review_id" '
     [ .[] | select(.pull_request_review_id == $rid)
-      | { path, line: (.line // .original_line), body } ]
+      | { id, path, line: (.line // .original_line), body } ]
   ' "$comments")"
   jq -n --argjson review "$prior" --argjson findings "$findings" '
     { review: { id: $review.id, state: $review.state,

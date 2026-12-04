@@ -540,7 +540,9 @@ meta="<!-- prr-meta ${version:+v=$version }mode=${mode} source_b=${source_b}${b_
 # the review, in the existing threads; they are never part of the review.
 replies="$(jq -c '[.replies // [] | .[] | select((.in_reply_to | type) == "number" and ((.body // "") != ""))]' "$payload")"
 
-jq --arg meta "$meta" 'del(.slack_summary, .source_b, .source_b_model, .source_c, .source_c_model, .source_c_counts, .prior, .ac, .author_replies, .replies, .reapproved, .conflict_fix, .gate)
+resolve_ids="$(jq -c '[.resolve // [] | .[] | select(type == "number")]' "$payload")"
+
+jq --arg meta "$meta" 'del(.slack_summary, .source_b, .source_b_model, .source_c, .source_c_model, .source_c_counts, .prior, .ac, .author_replies, .replies, .resolve, .reapproved, .conflict_fix, .gate)
     | if ((.body // "") | contains("<!-- prr -->")) then .
       else .body = ((.body // "") + "\n\n<!-- prr -->") end
     | if ((.body // "") | contains("<!-- prr-meta ")) then .
@@ -628,6 +630,36 @@ while IFS= read -r r; do
     echo "warning: could not post the reply in thread ${to}" >&2
   fi
 done < <(jq -c '.[]' <<<"$replies")
+
+# Resolve the threads the gate approved (payload `resolve`: prior findings'
+# comment ids, each replied to above). GitHub resolves through GraphQL; the
+# Forgejo/Gitea API has no way to resolve a conversation, so print where to.
+if [[ "$resolve_ids" != "[]" ]]; then
+  if [[ -n "${PRR_FORGE_HOST:-}" ]]; then
+    for id in $(jq -r '.[]' <<<"$resolve_ids"); do
+      echo "resolve by hand (the forge API cannot): https://${PRR_FORGE_HOST}/${repo}/pulls/${number}#issuecomment-${id}"
+    done
+  else
+    # ponytail: first 100 threads, paginate if a PR ever has more
+    threads="$(gh api graphql -F owner="${repo%%/*}" -F name="${repo#*/}" -F n="$number" -f query='
+      query($owner: String!, $name: String!, $n: Int!) {
+        repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+          reviewThreads(first: 100) { nodes { id isResolved comments(first: 1) { nodes { databaseId } } } } } } }' \
+      2>/dev/null || echo '{}')"
+    for id in $(jq -r '.[]' <<<"$resolve_ids"); do
+      tid="$(jq -r --argjson id "$id" '[.data.repository.pullRequest.reviewThreads.nodes[]?
+               | select(.comments.nodes[0].databaseId == $id and (.isResolved | not)) | .id][0] // empty' <<<"$threads")"
+      if [[ -z "$tid" ]]; then
+        echo "warning: no open thread starts at comment ${id}; not resolved" >&2
+      elif gh api graphql -f t="$tid" -f query='mutation($t: ID!) {
+             resolveReviewThread(input: {threadId: $t}) { thread { isResolved } } }' >/dev/null; then
+        echo "resolved thread of comment ${id}"
+      else
+        echo "warning: could not resolve the thread of comment ${id}" >&2
+      fi
+    done
+  fi
+fi
 
 # Optional: signal the review outcome on the team's PR chat post. No-op unless
 # both SLACK_BOT_TOKEN and PRR_CODE_REVIEWS_CHANNEL are set. We clear the

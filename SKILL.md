@@ -1210,6 +1210,10 @@ containing:
   `[{"in_reply_to": <comment id>, "body": "..."}]`. Posted after the review,
   in the existing threads, under the same plain-ASCII rules. Never used to
   restate a finding.
+- `resolve` — re-review only, optional; comment ids of prior findings whose
+  threads the user chose to resolve at R3, each with its reply in `replies`.
+  Resolved after the replies on GitHub; on a Forgejo/Gitea PR the script
+  prints a link per thread to resolve by hand.
 - `slack_summary` — **required whenever the review posts** (i.e. every run
   except a self-review, which posts nothing). A single short, plain,
   informal sentence summarizing the action you took, used as the threaded
@@ -1509,6 +1513,15 @@ status (a reply can say "fixed" when the code says otherwise):
 - **question** (`question`) — asks something. Answer it in a thread reply.
 - **none** (`none`) — no reply.
 
+For every finding that is **fixed** or **moot**, also draft a closing reply
+for its thread: one or two plain sentences saying what settled it, with the
+commit or `file:line` ("Fixed in abc1234: the guard now checks the tenant
+before the read."; "No longer applies: abc1234 removed the cache this was
+about."). Each prior finding carries its comment `id` in
+`pr-<N>-prior-review.json`; that is the thread to reply in, and the one
+resolved if the user picks it at R3. Partly fixed, open and unclear findings
+get no closing reply: their thread stays open.
+
 Thread replies are drafted here and shown at the gate like inline comments;
 nothing is posted before the user picks.
 
@@ -1535,7 +1548,9 @@ Show the user:
 - A per-finding status list — Fixed / Partially fixed / Not addressed /
   No longer applies / Unclear — each with its evidence and the kind of
   author reply.
-- Every drafted thread reply, verbatim, with the thread it answers.
+- Every drafted thread reply, verbatim, with the thread it answers. Mark the
+  closing replies on fixed and moot findings, since the second question
+  below decides those.
 - The acceptance-criteria check, one line per criterion, or the one line
   saying there was nothing to check.
 - Any regression noticed in R2, drift regressions included, and the
@@ -1561,6 +1576,23 @@ that comment (and the still-open findings) first.
 Same rule as step 5: **do not add a "Chat about this" option**, the tool
 appends its own. `AskUserQuestion` allows at most four options per
 question, which these fit within.
+
+**Fixed threads, a second question in the same call.** When R2 drafted
+closing replies (at least one finding is fixed or moot), ask a second
+question alongside the verdict, header "Fixed threads":
+
+| label | description |
+|---|---|
+| Reply and resolve (Recommended) | Post the N closing replies and resolve those threads. |
+| Reply only | Post the N closing replies; the threads stay open. |
+| Leave the threads | No closing replies; the summary carries the status. |
+
+On a Forgejo/Gitea PR the forge API cannot resolve a conversation: say so in
+the first option's description ("resolve by hand on the forge; the links are
+printed"). The answer applies only when the verdict pick posts a review;
+with "report only" nothing is posted, closing replies included. Replies
+answering the author (disagrees, question) are not part of this choice:
+they post with any review, as before.
 
 A re-review carries inline comments only on findings still open or newly
 regressed (see R4), so when everything is fixed there are none, and "as
@@ -1628,7 +1660,9 @@ The user's menu pick from R3 maps to one of:
   rule applies here too; a re-review is just as capable of approving commits
   it never read). Then build `/tmp/pr-<N>-review.json` as in
   step 6, with `commit_id` set to the **current** head sha. The `body`
-  summarizes the per-finding status; include inline `comments` only on
+  summarizes the per-finding status, except for threads that get a closing
+  reply: those already say how they were settled, so the body names only the
+  verdict and what is still open, in a sentence or two. Include inline `comments` only on
   findings that are still open or newly regressed, on acceptance criteria
   that are missing or partly done, and as questions on criteria that are
   still unclear and were not already asked last round (anchored on lines in
@@ -1638,8 +1672,13 @@ The user's menu pick from R3 maps to one of:
   zeros when the earlier review had no findings), `author_replies`, the
   reply kinds from R2, as
   `{"fixed": N, "deferred": N, "disagrees": N, "question": N, "none": N}`,
-  `replies` for the approved thread replies, and `ac` as step 6
-  describes. Both are recorded in `prr-meta` as counts and stripped from
+  `replies` for the approved thread replies (the closing replies only when
+  the "Fixed threads" pick was a reply option), `resolve` with the comment
+  ids of the threads to resolve (only on "Reply and resolve"; each needs its
+  closing reply in `replies`, which `check-payload.py` enforces), and `ac` as
+  step 6 describes. `post-review.sh` posts the replies, then resolves on
+  GitHub; on a Forgejo/Gitea PR it prints a link per thread instead, and you
+  pass those links on to the user. Both are recorded in `prr-meta` as counts and stripped from
   the posted body. Then run the post script with the payload.
 
 - **Full review now** - do **not** run `post-review.sh`: it ends the run,

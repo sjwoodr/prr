@@ -27,6 +27,9 @@ Source B skip that the rules did not allow and "no ticket" for a linked one):
 - reapproved: "conflict-fix" (a re-approval posted without the gate) needs
   conflict-fix.py's evidence to have found the PR eligible, for this same
   head, and the review to be a bare APPROVE: no inline comments, no replies.
+- resolve: every thread a re-review resolves is one of the prior review's
+  findings (/tmp/pr-<N>-prior-review.json) and gets a reply in the same payload,
+  so a thread is never closed without saying why.
 - gate: "auto" (any review posted without the gate) must qualify under the
   PRR_AUTO_POLICY level and the facts setup-review.sh recorded for this head
   in /tmp/pr-<N>-auto.json (auto_policy.py has the rules).
@@ -203,6 +206,22 @@ def check_reapproval(payload, tmp, number, mode):
     return out
 
 
+def check_resolve(payload, tmp, number):
+    ids = payload.get("resolve") or []
+    if not ids:
+        return []
+    try:
+        prior = json.load(open(os.path.join(tmp, f"pr-{number}-prior-review.json")))
+    except (FileNotFoundError, ValueError):
+        return ["resolve outside a re-review: only a prior review's threads are resolved"]
+    findings = {f.get("id") for f in prior.get("findings") or []}
+    replied = {r.get("in_reply_to") for r in payload.get("replies") or [] if (r.get("body") or "").strip()}
+    out = [f"resolve {i}: not one of the prior review's findings" for i in ids if i not in findings]
+    out += [f"resolve {i}: no reply in that thread; say why before resolving it"
+            for i in ids if i in findings and i not in replied]
+    return out
+
+
 def check(number, payload_path, tmp="/tmp"):
     payload = json.load(open(payload_path))
     try:
@@ -220,6 +239,7 @@ def check(number, payload_path, tmp="/tmp"):
             + check_source_c(payload, tmp, number, paths)
             + check_ac(payload, view)
             + check_reapproval(payload, tmp, number, mode)
+            + check_resolve(payload, tmp, number)
             + auto_policy.check(payload, auto_policy.load(os.path.join(tmp, f"pr-{number}-auto.json")), mode))
 
 
@@ -314,6 +334,16 @@ def selftest():
         assert check("7", os.path.join(tmp, "p.json"), tmp) == []
         put("p.json", re_ok)
         assert any("evidence says no" in p for p in check("7", os.path.join(tmp, "p.json"), tmp))
+        # Resolving: only the prior review's findings, and only with a reply.
+        reply = {"in_reply_to": 11, "body": "Fixed in abc1234."}
+        put("p.json", {**gated, "replies": [reply], "resolve": [11]})
+        assert any("outside a re-review" in p for p in check("7", os.path.join(tmp, "p.json"), tmp))
+        put("pr-7-prior-review.json", {"findings": [{"id": 11}, {"id": 12}]})
+        assert check("7", os.path.join(tmp, "p.json"), tmp) == []
+        put("p.json", {**gated, "replies": [reply], "resolve": [11, 12]})
+        assert any("12: no reply" in p for p in check("7", os.path.join(tmp, "p.json"), tmp))
+        put("p.json", {**gated, "replies": [reply, {"in_reply_to": 99, "body": "x"}], "resolve": [11, 99]})
+        assert any("99: not one of" in p for p in check("7", os.path.join(tmp, "p.json"), tmp))
     assert all_prose(["README.md", "docs/x.rst", "LICENSE"])
     assert not all_prose(["README.md", "CLAUDE.md"])
     assert not all_prose([".github/workflows/ci.md"])
