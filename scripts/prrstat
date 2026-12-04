@@ -39,6 +39,15 @@ downgrade note, for output you share.
 Run it from anywhere: ~/.claude/skills/prr/scripts/prrstat (or link it onto
 your PATH). It needs gh, logged in.
 
+Forgejo / Gitea: every host in PRR_FORGEJO_HOSTS is read too, through prr's
+backend (scripts/forge.py, same token: PRR_FORGEJO_TOKEN or the tea login), and
+its reviews count alongside GitHub's. Their repo is HOST/OWNER/REPO, so a PR
+number that exists on both stays two PRs. A host that fails is skipped with a
+warning; so is GitHub when a forge host is listed. A tea login on a host the
+setting leaves out gets a warning, since its reviews would be missing. --usage
+reads the forge when the current directory's origin is on a listed host, or for
+--repo HOST/OWNER/REPO.
+
 --usage looks at everyone's reviews instead of yours: every PR in the current
 repo (or --repo) updated in the window, every human review on it, and which of
 them prr posted. Per reviewer: how many reviews ran prr, approvals, inline
@@ -54,7 +63,13 @@ import shutil
 import statistics
 import subprocess
 import sys
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+
+# prr's Forgejo / Gitea backend, beside this file (also when run through a link).
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import forge  # noqa: E402
 
 QUERY = """
 query($q: String!, $login: String!, $after: String) {
@@ -99,6 +114,113 @@ def search(login, since, repo):
         if not page["pageInfo"]["hasNextPage"]:
             return prs
         after = page["pageInfo"]["endCursor"]
+
+
+def warn(msg):
+    print(f"prrstat: {msg}", file=sys.stderr)
+
+
+def tea_hosts(path=os.path.expanduser("~/.config/tea/config.yml")):
+    """Hosts of the tea logins (the `url:` keys in tea's own file)."""
+    try:
+        text = open(path).read()
+    except OSError:
+        return []
+    urls = re.findall(r"^\s*url:\s*(\S+)", text, re.M)
+    return sorted({urllib.parse.urlparse(u.strip("'\"")).hostname for u in urls} - {None})
+
+
+def split_host(repo, hosts):
+    """(host, OWNER/REPO) for a --repo of HOST/OWNER/REPO on a listed host, else (None, repo)."""
+    parts = (repo or "").split("/")
+    if len(parts) == 3 and parts[0].lower() in hosts:
+        return parts[0].lower(), "/".join(parts[1:])
+    return None, repo
+
+
+def forge_author(item):
+    """A forge PR's author. A migrated PR whose author has no account there
+    belongs to the forge's ghost user; the original login, if the migration
+    kept it, is used instead."""
+    return item.get("original_author") or (item.get("user") or {}).get("login", "?")
+
+
+def forge_reviews(f, repo, number, keep):
+    """The reviews on one forge PR that keep(raw review) accepts, as the review
+    nodes the GitHub queries return. Forgejo has no thread replies: prr's
+    backend posts one as a bodiless review on the commented line, so a comment
+    on the same path, side and line as an earlier one counts as a reply, the
+    way forge.py threads them for prr. Comments are fetched only when a
+    bodiless review needs that answer."""
+    nodes = []
+    for raw in f.get_all(f"repos/{repo}/pulls/{number}/reviews"):
+        r = forge.review_to_gh(raw)
+        if not r or not keep(raw):
+            continue
+        nodes.append({"id": r["id"], "state": r["state"], "body": r["body"], "url": r["html_url"],
+                      "submittedAt": None if r["state"] == "PENDING" else r["submitted_at"],
+                      "author": {"__typename": "User", "login": r["user"]["login"]},
+                      "comments": {"totalCount": raw.get("comments_count") or 0, "nodes": []}})
+    if any(n["comments"]["totalCount"] and not n["body"].strip() for n in nodes):
+        by_review = {}
+        for c in forge.Gh(f).comments(repo, number):
+            reply = {"id": c["in_reply_to_id"]} if c["in_reply_to_id"] else None
+            by_review.setdefault(c["pull_request_review_id"], []).append({"replyTo": reply})
+        for n in nodes:
+            n["comments"]["nodes"] = by_review.get(n["id"], [])
+    return nodes
+
+
+def in_parallel(fn, items):
+    """fn over items, eight at a time: one forge request per PR is the slow part."""
+    with ThreadPoolExecutor(8) as pool:
+        return list(pool.map(fn, items))
+
+
+def forge_search(f, login, since, repo):
+    """The PRs on one forge host that login reviewed and that were updated in
+    the window, in search()'s shape. A review moves the PR's updated time, as
+    on GitHub, so the window misses none."""
+    q = f"repos/issues/search?type=pulls&state=all&reviewed=true&since={since:%Y-%m-%dT%H:%M:%SZ}"
+    issues = [i for i in f.get_all(q) if not repo or i["repository"]["full_name"].lower() == repo.lower()]
+    mine = lambda raw: (raw.get("user") or {}).get("login") == login
+    reviews = in_parallel(lambda i: forge_reviews(f, i["repository"]["full_name"], i["number"], mine), issues)
+    return [{"number": i["number"], "title": i["title"], "url": i["html_url"],
+             "state": "MERGED" if (i.get("pull_request") or {}).get("merged") else i["state"].upper(),
+             "repository": {"nameWithOwner": f"{f.host}/{i['repository']['full_name']}"},
+             "author": {"login": forge_author(i)}, "reviews": {"nodes": nodes}}
+            for i, nodes in zip(issues, reviews)]
+
+
+def my_rows(since, repo, hosts):
+    """Your reviews in the window on GitHub and on each listed forge host, and
+    the logins they were read as. --repo HOST/OWNER/REPO reads only that host."""
+    only, name = split_host(repo, hosts)
+    rows, logins = [], []
+    if not only:
+        try:
+            login = gh_json(["api", "user"])["login"]
+            rows += rows_for(search(login, since, repo), since, login)
+            logins.append(login)
+        except (subprocess.CalledProcessError, OSError) as e:
+            if not hosts:
+                raise
+            warn(f"skipping GitHub: {(getattr(e, 'stderr', None) or str(e)).strip()}")
+    for host in hosts:
+        if only and host != only:
+            continue
+        try:
+            f = forge.Forge(host)
+            login = f.get("user")["login"]
+            rows += rows_for(forge_search(f, login, since, name), since, login)
+            logins.append(f"{login}@{host}")
+        except (forge.ForgeError, OSError) as e:
+            warn(f"skipping {host}: {e}")
+    unlisted = [h for h in tea_hosts() if h not in hosts and h != "github.com"]
+    if unlisted:
+        warn(f"tea has a login on {', '.join(unlisted)}, which PRR_FORGEJO_HOSTS does not list: "
+             "reviews there are not counted")
+    return sorted(rows, key=lambda r: r["at"]), logins
 
 
 def classify(body):
@@ -897,6 +1019,24 @@ def usage_search(repo, since):
         after = page["pageInfo"]["endCursor"]
 
 
+def forge_usage_search(f, repo, since):
+    """Every PR in a forge repo updated in the window, in usage_search()'s
+    shape. Reviews by the ghost user (migrated, no account) or the Actions user
+    are left out, as bots are on GitHub."""
+    recent, page = [], 1
+    while True:
+        batch = f.get(f"repos/{repo}/pulls?state=all&sort=recentupdate&page={page}&limit={forge.PAGE}") or []
+        fresh = [p for p in batch if datetime.fromisoformat(p["updated_at"].replace("Z", "+00:00")) >= since]
+        recent += fresh
+        if len(fresh) < len(batch) or len(batch) < forge.PAGE:
+            break
+        page += 1
+    person = lambda raw: (raw.get("user") or {}).get("id", 0) > 0
+    reviews = in_parallel(lambda p: forge_reviews(f, repo, p["number"], person), recent)
+    return [{"number": p["number"], "author": {"login": forge_author(p)}, "reviews": {"nodes": nodes}}
+            for p, nodes in zip(recent, reviews)]
+
+
 def usage_rows(prs, since):
     """Every human review in the window, on someone else's PR, classified."""
     rows = []
@@ -925,7 +1065,7 @@ def upstream_versions():
     """(latest short sha on prr's default branch, a cache for how far behind others are)."""
     try:
         head = gh_json(["api", f"repos/{PRR_UPSTREAM}/commits/HEAD"])["sha"][:7]
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, OSError):
         return None, {}
     return head, {}
 
@@ -1121,9 +1261,25 @@ def usage_dashboard(rows, people, head, cache, repo, days, hide_auto):
 
 
 def usage_main(a):
-    repo = a.repo or current_repo()
+    hosts = forge.listed_hosts()
+    host, repo = split_host(a.repo, hosts)
+    if not a.repo:
+        for h in hosts:
+            if forge.origin_repo(h):
+                host, repo = h, forge.origin_repo(h)
+                break
+        else:
+            repo = current_repo()
     since = datetime.now(timezone.utc) - timedelta(days=a.days)
-    rows = usage_rows(usage_search(repo, since), since)
+    if host:
+        try:
+            prs = forge_usage_search(forge.Forge(host), repo, since)
+        except (forge.ForgeError, OSError) as e:
+            sys.exit(f"prrstat --usage: {host}: {e}")
+        repo = f"{host}/{repo}"
+    else:
+        prs = usage_search(repo, since)
+    rows = usage_rows(prs, since)
     if a.hide_auto:
         for r in rows:
             if r["tool"].startswith("auto"):
@@ -1151,7 +1307,7 @@ def usage_main(a):
 def main():
     ap = argparse.ArgumentParser(description="Stats for the PR reviews you posted recently.")
     ap.add_argument("--days", type=int, default=7, help="window in days (default 7)")
-    ap.add_argument("--repo", help="limit to one OWNER/REPO")
+    ap.add_argument("--repo", help="limit to one OWNER/REPO (HOST/OWNER/REPO: only that forge host)")
     ap.add_argument("--json", action="store_true", help="the summary as JSON (-v adds every review)")
     ap.add_argument("-v", "--verbose", action="store_true", help="list every review before the summary")
     ap.add_argument("--plain", action="store_true", help="plain text summary, no colour")
@@ -1166,15 +1322,17 @@ def main():
         return
 
     since = datetime.now(timezone.utc) - timedelta(days=a.days)
-    login = gh_json(["api", "user"])["login"]
-    rows = rows_for(search(login, since, a.repo), since, login)
+    hosts = forge.listed_hosts()
+    rows, logins = my_rows(since, a.repo, hosts)
+    login = ", ".join(logins) or "you"
     if a.hide_auto:
         for r in rows:
             if r["tool"].startswith("auto"):
                 r["tool"] = "prr"
             r["downgraded"] = False
 
-    self_runs = local_self_reviews(since, a.repo)
+    # The run log names a repo OWNER/REPO, whichever host it is on.
+    self_runs = local_self_reviews(since, split_host(a.repo, hosts)[1])
     if a.json:
         out = summary_data(rows, a.days, since, login, self_runs)
         if a.verbose:

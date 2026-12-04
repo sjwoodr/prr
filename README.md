@@ -1237,6 +1237,18 @@ behind prr's default branch (`PRR_UPSTREAM`, default `sjwoodr/prr`) the
 version their latest review recorded is. It needs `gh`, logged in; link it
 onto your `PATH` to run it as `prrstat`.
 
+With [`PRR_FORGEJO_HOSTS`](#forgejo--gitea-opt-in-prr_forgejo_hosts) set, it
+also reads your reviews on each listed host, with the same token `forge.py`
+uses, and counts them with GitHub's. A forge PR's repo is `HOST/OWNER/REPO`, so
+a number that exists on both stays two PRs, and `--repo HOST/OWNER/REPO` reads
+that host only. A PR migrated from GitHub whose author has no account on the
+forge shows the forge's ghost user, unless the migration kept the original
+login. A host that fails is skipped with a warning, and so is GitHub when a
+host is listed, so a forge-only setup works without `gh`. A `tea` login on a
+host the variable leaves out gets a warning, since its reviews would be
+missing. `--usage` reads the forge when the current directory's `origin` is on
+a listed host, or with `--repo HOST/OWNER/REPO`.
+
 ## Requirements
 
 - **Claude Code**, or **Cursor** (2.4+) — `prr` uses the portable `SKILL.md`
@@ -1318,7 +1330,7 @@ prr/
     ├── prr-fanout-wezterm.sh # backend: wezterm-native panes, no tmux (Linux only)
     ├── prr-fanout-common.sh  # shared helpers sourced by both fan-out backends
     ├── prr-local.py      # experimental: single-source review by a local Ollama model
-    ├── prrstat           # stats from the review markers and the run log
+    ├── prrstat           # stats from the review markers and the run log (GitHub and listed forge hosts)
     └── slack_react.py    # optional: react on the PR's chat post (opt-in via env)
 prr-local/
 └── SKILL.md              # the prr-local skill, for agent harnesses on a local model (link it into ~/.agents/skills)
