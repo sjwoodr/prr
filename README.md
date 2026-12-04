@@ -1211,6 +1211,30 @@ Differences from GitHub, all forced by the API:
 Tested against Forgejo 17. Gitea serves the same API and is expected to work,
 but is untested.
 
+## Review stats (`prrstat`)
+
+`scripts/prrstat` reads back what prr records: the hidden markers on the
+reviews you posted (see [Good to know](#good-to-know)) and the local run log.
+
+```bash
+~/.claude/skills/prr/scripts/prrstat                  # your reviews, last 7 days
+~/.claude/skills/prr/scripts/prrstat --days 30 --repo OWNER/REPO --verbose
+~/.claude/skills/prr/scripts/prrstat --usage          # everyone's reviews in this repo
+```
+
+On a terminal it draws a dashboard: verdicts, which tool posted each review
+(`prr`, `auto:<rule>` for one posted without the gate, `no-tool`), rounds per
+PR, authors, how the reviews ran (mode, fan-out, `PRR_TRIGGER`, the sources
+that returned) and time to the gate versus time waiting on you, plus the JEB
+counts. Self-reviews post nothing, so they come from the run log and cover
+only this machine. `--plain` (or a pipe) prints a text summary, `--json` the
+same for scripts, and `--hide-auto` counts reviews posted without the gate
+as plain prr, for output you share. `--usage` lists every reviewer of the
+repo's PRs in the window, how many of their reviews ran prr, and how far
+behind prr's default branch (`PRR_UPSTREAM`, default `sjwoodr/prr`) the
+version their latest review recorded is. It needs `gh`, logged in; link it
+onto your `PATH` to run it as `prrstat`.
+
 ## Requirements
 
 - **Claude Code**, or **Cursor** (2.4+) — `prr` uses the portable `SKILL.md`
@@ -1292,6 +1316,7 @@ prr/
     ├── prr-fanout-wezterm.sh # backend: wezterm-native panes, no tmux (Linux only)
     ├── prr-fanout-common.sh  # shared helpers sourced by both fan-out backends
     ├── prr-local.py      # experimental: single-source review by a local Ollama model
+    ├── prrstat           # stats from the review markers and the run log
     └── slack_react.py    # optional: react on the PR's chat post (opt-in via env)
 prr-local/
 └── SKILL.md              # the prr-local skill, for agent harnesses on a local model (link it into ~/.agents/skills)

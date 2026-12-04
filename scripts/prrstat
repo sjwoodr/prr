@@ -2,14 +2,18 @@
 """prrstat - stats for the PR reviews you posted in the last N days.
 
 Only reviews submitted by you (the gh-authenticated user) inside the window
-count. Each one is classified from the hidden markers prr and prr-auto append:
+count. Each one is classified from the hidden markers prr appends:
 
   <!-- prr -->                      a /prr review
   <!-- prr-meta k=v ... -->         mode, source_b, source_c, fanout, a_s, b_s, c_s,
-                                    gate_s, wait_s, total_s
-  <!-- prr-auto -->                 a /prr-auto review
-  <!-- prr-auto-meta k=v ... -->    policy, downgraded
-  <!-- prr-auto-handoff -->         prr-auto's loop-cap handoff note
+                                    gate_s, wait_s, total_s; gate=auto and
+                                    auto_rule on a review posted without the
+                                    gate under PRR_AUTO_POLICY (tool "auto:<rule>")
+  <!-- prr-handoff -->              the auto policy's loop-cap handoff note
+
+and from the older ones of the retired unattended wrapper, still on old
+reviews: <!-- prr-auto --> with <!-- prr-auto-meta policy=... downgraded=... -->
+(tool "auto:<policy>") and its handoff note <!-- prr-auto-handoff -->.
 
 "sources" counts the passes that returned: 1 (A only), 2 (A and the security
 pass B), 3 (A, B and the consequences pass C); a re-review runs none. Self-
@@ -29,8 +33,11 @@ Usage:
 On a terminal it draws a colour dashboard; piped or with --plain it prints a
 text summary. --verbose lists every review above either. --json prints the
 summary as JSON for scripts; with --verbose it adds every review.
---hide-auto counts prr-auto reviews as prr and drops the downgrade note, for
-output you share.
+--hide-auto counts reviews posted without the gate as prr and drops the
+downgrade note, for output you share.
+
+Run it from anywhere: ~/.claude/skills/prr/scripts/prrstat (or link it onto
+your PATH). It needs gh, logged in.
 
 --usage looks at everyone's reviews instead of yours: every PR in the current
 repo (or --repo) updated in the window, every human review on it, and which of
@@ -68,6 +75,9 @@ query($q: String!, $login: String!, $after: String) {
 """
 
 META_RE = re.compile(r"<!-- (prr-meta|prr-auto-meta) ([^>]*?) -->")
+# The loop-cap note an auto policy posts instead of another round (and the
+# retired wrapper's older spelling): not a review of the code.
+HANDOFF_MARKERS = ("<!-- prr-handoff -->", "<!-- prr-auto-handoff -->")
 
 
 def gh_json(args):
@@ -97,10 +107,12 @@ def classify(body):
         for pair in kv.split():
             k, _, v = pair.partition("=")
             meta[k] = v
-    if "<!-- prr-auto-handoff -->" in body:
+    if any(m in body for m in HANDOFF_MARKERS):
         tool = "handoff"
     elif "<!-- prr-auto -->" in body:
         tool = f"auto:{meta['policy']}" if "policy" in meta else "auto"
+    elif "<!-- prr -->" in body and meta.get("gate") == "auto":
+        tool = f"auto:{meta['auto_rule']}" if "auto_rule" in meta else "auto"
     elif "<!-- prr -->" in body:
         tool = "prr"
     else:
@@ -144,14 +156,14 @@ def timing_rows(rows):
 
 
 def counts_as_review(r):
-    """A submitted review, not a thread reply or prr-auto's handoff note."""
+    """A submitted review, not a thread reply or an auto policy's handoff note."""
     if not r["submittedAt"]:
         return False  # pending (unsubmitted)
     body = r["body"] or ""
     comments = r["comments"]["nodes"]
     if not body.strip() and comments and all(c["replyTo"] for c in comments):
         return False  # GitHub records each thread reply as a bodiless review
-    return "<!-- prr-auto-handoff -->" not in body
+    return not any(m in body for m in HANDOFF_MARKERS)
 
 
 # The finding and ticket checks prr records as counts (2026-10-08 on).
@@ -696,7 +708,7 @@ def print_dashboard(rows, days, since, verbose=False):
             "approve": (GREEN, mix(GREEN, CYAN, 0.6)),
             "changes": (RED, mix(RED, FUCHSIA, 0.5)),
             "comment-only": (AMBER, mix(AMBER, RED, 0.4))}),
-        # prr-auto's policies fold into one "auto" row unless --verbose.
+        # Reviews posted without the gate fold into one "auto" row unless --verbose.
         [section("TOOL", col)] + chart(tally_dict(
             r["tool"] if verbose else r["tool"].split(":")[0] for r in rows), col), col)
     rereviewed = sum(n > 1 for n in rounds.values())
@@ -1043,7 +1055,7 @@ def usage_summary(rows, people, head, repo, days, hide_auto):
         print("  " + line)
     autos = sum(p["auto"] for p in users)
     if autos and not hide_auto:
-        print(f"\n  {autos} of those prr reviews were unattended (prr-auto).")
+        print(f"\n  {autos} of those prr reviews were posted without the gate (auto policy).")
     print("\n  " + USAGE_NOTES)
 
 
@@ -1103,7 +1115,7 @@ def usage_dashboard(rows, people, head, cache, repo, days, hide_auto):
             print(l)
 
     autos = sum(p["auto"] for p in users)
-    notes = [f"{autos} unattended (prr-auto)"] if autos and not hide_auto else []
+    notes = [f"{autos} without the gate (auto policy)"] if autos and not hide_auto else []
     print(" " + fg(FAINT, "· ") + fg(DIM, " · ".join(notes + ["self-reviews post nothing, so they never show"])))
     print(" " + fg(FAINT, "· ") + fg(DIM, "version: ok latest · -N behind · + edited · fork = not prr's"))
 
@@ -1143,7 +1155,7 @@ def main():
     ap.add_argument("--json", action="store_true", help="the summary as JSON (-v adds every review)")
     ap.add_argument("-v", "--verbose", action="store_true", help="list every review before the summary")
     ap.add_argument("--plain", action="store_true", help="plain text summary, no colour")
-    ap.add_argument("--hide-auto", action="store_true", help="count prr-auto reviews as prr, for sharing")
+    ap.add_argument("--hide-auto", action="store_true", help="count reviews posted without the gate as prr, for sharing")
     ap.add_argument("--usage", action="store_true",
                     help="who on the team runs prr in this repo (or --repo), with versions")
     a = ap.parse_args()
