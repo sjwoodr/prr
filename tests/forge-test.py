@@ -185,6 +185,7 @@ apps = "Library/Application Support"
 expect("the tea token is found under Application Support", apps.replace(" ", "_"), tea_token_with(apps))
 expect("$XDG_CONFIG_HOME wins over the others", "xdg", tea_token_with("xdg", apps, ".config", xdg=True))
 expect("~/.config is used when Application Support has none", ".config", tea_token_with(".config"))
+expect("Application Support wins over ~/.config", apps.replace(" ", "_"), tea_token_with(apps, ".config"))
 
 # --- Slack matching: GitHub unchanged, Forgejo only when listed ---------------------
 text = "Two PRs: <https://github.com/acme/widgets/pull/12> and <https://git.example.com/acme/widgets/pulls/13>"

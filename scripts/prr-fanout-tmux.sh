@@ -214,6 +214,13 @@ OSA
     tcdir="$HOME/.warp/tab_configs"
     [[ "$term_bundle" == *Preview* ]] && tcdir="$HOME/.warp-preview/tab_configs"
     tcname="prr-fanout-$$"
+    # Leftovers: the fixed name older versions used, and per-run files whose
+    # run was killed before its EXIT trap (kill -9).
+    rm -f "$tcdir/prr-fanout.toml"
+    for f in "$tcdir"/prr-fanout-*.toml; do
+      p="${f##*-}"; p="${p%.toml}"
+      [[ "$p" =~ ^[0-9]+$ ]] && ! kill -0 "$p" 2>/dev/null && rm -f "$f"
+    done
     trap 'rm -f "$tcdir/$tcname.toml"' EXIT
     if mkdir -p "$tcdir" \
       && printf 'name = "prr fan-out %s"\n\n[[panes]]\nid = "main"\ntype = "terminal"\ncommands = ["%s; exit"]\n' \
