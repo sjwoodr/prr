@@ -1,0 +1,1190 @@
+#!/usr/bin/env python3
+"""prrstat - stats for the PR reviews you posted in the last N days.
+
+Only reviews submitted by you (the gh-authenticated user) inside the window
+count. Each one is classified from the hidden markers prr and prr-auto append:
+
+  <!-- prr -->                      a /prr review
+  <!-- prr-meta k=v ... -->         mode, source_b, source_c, fanout, a_s, b_s, c_s,
+                                    gate_s, wait_s, total_s
+  <!-- prr-auto -->                 a /prr-auto review
+  <!-- prr-auto-meta k=v ... -->    policy, downgraded
+  <!-- prr-auto-handoff -->         prr-auto's loop-cap handoff note
+
+"sources" counts the passes that returned: 1 (A only), 2 (A and the security
+pass B), 3 (A, B and the consequences pass C); a re-review runs none. Self-
+reviews post nothing, so they come from prr's local run log instead
+(~/.local/state/prr/runs.jsonl, or PRR_RUN_LOG) and only cover this machine.
+
+A review with none of them is "no-tool". Reviews posted before a marker
+existed show "-" for what it would have recorded. Your own PRs are skipped,
+and so are thread replies (GitHub records each reply as a bodiless review).
+The rnd column is round/rounds: this review's place among all your reviews of
+that PR, so 1 is the first look and 2+ are re-reviews.
+
+Usage:
+  prrstat [--days N] [--repo OWNER/REPO] [--verbose] [--plain] [--json] [--hide-auto]
+  prrstat --usage [--days N] [--repo OWNER/REPO] [--plain] [--json] [--hide-auto]
+
+On a terminal it draws a colour dashboard; piped or with --plain it prints a
+text summary. --verbose lists every review above either. --json prints the
+summary as JSON for scripts; with --verbose it adds every review.
+--hide-auto counts prr-auto reviews as prr and drops the downgrade note, for
+output you share.
+
+--usage looks at everyone's reviews instead of yours: every PR in the current
+repo (or --repo) updated in the window, every human review on it, and which of
+them prr posted. Per reviewer: how many reviews ran prr, approvals, inline
+comments, modes, fan-out, both security passes, JEB checks, median time, and the
+prr version their latest review recorded (prr-meta v=<short sha>) with how many
+commits it is behind prr's default branch (PRR_UPSTREAM, default sjwoodr/prr).
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+
+QUERY = """
+query($q: String!, $login: String!, $after: String) {
+  search(query: $q, type: ISSUE, first: 25, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number title url state
+        repository { nameWithOwner }
+        author { login }
+        reviews(author: $login, first: 50) {
+          nodes { state submittedAt url body comments(first: 50) { totalCount nodes { replyTo { id } } } }
+        }
+      }
+    }
+  }
+}
+"""
+
+META_RE = re.compile(r"<!-- (prr-meta|prr-auto-meta) ([^>]*?) -->")
+
+
+def gh_json(args):
+    out = subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+    return json.loads(out)
+
+
+def search(login, since, repo):
+    q = f"is:pr reviewed-by:{login} updated:>={since:%Y-%m-%d}"
+    if repo:
+        q += f" repo:{repo}"
+    after, prs = None, []
+    while True:
+        args = ["api", "graphql", "-f", f"query={QUERY}", "-f", f"q={q}", "-f", f"login={login}"]
+        if after:
+            args += ["-f", f"after={after}"]
+        page = gh_json(args)["data"]["search"]
+        prs += [n for n in page["nodes"] if n]
+        if not page["pageInfo"]["hasNextPage"]:
+            return prs
+        after = page["pageInfo"]["endCursor"]
+
+
+def classify(body):
+    meta = {}
+    for kind, kv in META_RE.findall(body):
+        for pair in kv.split():
+            k, _, v = pair.partition("=")
+            meta[k] = v
+    if "<!-- prr-auto-handoff -->" in body:
+        tool = "handoff"
+    elif "<!-- prr-auto -->" in body:
+        tool = f"auto:{meta['policy']}" if "policy" in meta else "auto"
+    elif "<!-- prr -->" in body:
+        tool = "prr"
+    else:
+        tool = "no-tool"
+    return tool, meta
+
+
+def secs(v):
+    return int(v) if v and v.isdigit() else None
+
+
+def fmt_secs(s):
+    if s is None:
+        return "-"
+    if s >= 3600:
+        return f"{s // 3600}h{s % 3600 // 60:02d}"
+    return f"{s // 60}:{s % 60:02d}"
+
+
+# total_s runs from setup to the post, so it counts a wait at the approval
+# gate: a review that reached the gate at midnight and was approved at 7:30
+# reads 7.5 hours. Reviews from 2026-10-20 on record gate_s (start to gate)
+# and wait_s (gate to post) apart. Older ones have only the total; past this
+# it is taken to include a wait and left out of the review time.
+LEGACY_WAIT_CAP = 2 * 3600
+
+
+def review_secs(gate_s, total_s):
+    """The review's own working time: start to the gate."""
+    if gate_s is not None:
+        return gate_s
+    return total_s if total_s is not None and total_s <= LEGACY_WAIT_CAP else None
+
+
+def timing_rows(rows):
+    """The series every timing view shows, in order, as (key, label)."""
+    out = [("a_s", "source A"), ("b_s", "source B")]
+    if any(r.get("c_s") is not None for r in rows):
+        out.append(("c_s", "source C"))
+    return out + [("review_s", "to gate"), ("wait_s", "your call")]
+
+
+def counts_as_review(r):
+    """A submitted review, not a thread reply or prr-auto's handoff note."""
+    if not r["submittedAt"]:
+        return False  # pending (unsubmitted)
+    body = r["body"] or ""
+    comments = r["comments"]["nodes"]
+    if not body.strip() and comments and all(c["replyTo"] for c in comments):
+        return False  # GitHub records each thread reply as a bodiless review
+    return "<!-- prr-auto-handoff -->" not in body
+
+
+# The finding and ticket checks prr records as counts (2026-10-08 on).
+PRIOR_STATUSES = ("fixed", "partly", "open", "moot", "unclear")
+AC_STATUSES = ("done", "partly", "missing", "unclear")
+REPLY_KINDS = ("fixed", "deferred", "disagrees", "question", "none")
+# Why there was nothing to check. "unread" (the ticket could not be fetched)
+# is kept apart from "no-criteria": one is a gap in the review, not the ticket.
+AC_SKIPS = ("no-ticket", "no-criteria", "unread")
+
+
+def checks(meta, prefix, statuses):
+    """{status: count} when the review recorded these keys, else None."""
+    if f"{prefix}{statuses[0]}" not in meta:
+        return None
+    return {k: secs(meta.get(prefix + k)) or 0 for k in statuses}
+
+
+def check_totals(rows):
+    """Summed counts across the reviews that recorded each check."""
+    prior = [r["prior"] for r in rows if r["prior"]]
+    ac = [r["ac"] for r in rows if isinstance(r["ac"], dict)]
+    replies = [r["replies"] for r in rows if r["replies"]]
+    return {
+        "prior": {"reviews": len(prior), **{k: sum(p[k] for p in prior) for k in PRIOR_STATUSES}},
+        "replies": {"reviews": len(replies), **{k: sum(p[k] for p in replies) for k in REPLY_KINDS}},
+        "ac": {"reviews": len(ac), **{k: sum(a[k] for a in ac) for k in AC_STATUSES},
+               "skipped": {k: sum(r["ac"] == k for r in rows) for k in AC_SKIPS}},
+    }
+
+
+def rows_for(prs, since, login):
+    rows = []
+    for pr in prs:
+        if (pr["author"] or {}).get("login") == login:
+            continue
+        # Round = this review's place among all your reviews of the PR, in or
+        # out of the window: 1 is the first look, 2+ are re-reviews. Derived
+        # rather than stamped, so it works for reviews older than the markers.
+        reviews = sorted((r for r in pr["reviews"]["nodes"] if counts_as_review(r)),
+                         key=lambda r: r["submittedAt"])
+        for rnd, r in enumerate(reviews, 1):
+            at = datetime.fromisoformat(r["submittedAt"].replace("Z", "+00:00"))
+            if at < since:
+                continue
+            tool, meta = classify(r["body"] or "")
+            mode = meta.get("mode", "-")
+            rows.append({
+                "at": at,
+                "repo": pr["repository"]["nameWithOwner"],
+                "number": pr["number"],
+                "title": pr["title"],
+                "author": (pr["author"] or {}).get("login", "?"),
+                "pr_state": pr["state"],
+                "event": r["state"],
+                "inline": r["comments"]["totalCount"],
+                "round": rnd,
+                "rounds": len(reviews),
+                "tool": tool,
+                "mode": {"full-review": "full", "re-review": "re", "self-review": "self"}.get(mode, mode),
+                "source_b": meta.get("source_b", "-"),
+                # Absent on a metered review = Source C was not asked for.
+                "source_c": meta.get("source_c", "off" if mode != "-" else "-"),
+                "sources": sources_of(mode, meta.get("source_b"), meta.get("source_c")),
+                "fanout": meta.get("fanout") == "1",
+                "trigger": meta.get("trigger", ""),
+                "downgraded": meta.get("downgraded") == "1",
+                # Re-approved without the gate: the push only resolved conflicts.
+                "reapproved": meta.get("reapproved") == "conflict-fix",
+                # What the opt-in conflict-fix check made of a re-review, if it ran.
+                "cf": meta.get("cf"),
+                "a_s": secs(meta.get("a_s")),
+                "b_s": secs(meta.get("b_s")),
+                "c_s": secs(meta.get("c_s")),
+                "gate_s": secs(meta.get("gate_s")),
+                "wait_s": secs(meta.get("wait_s")),
+                "total_s": secs(meta.get("total_s")),
+                "review_s": review_secs(secs(meta.get("gate_s")), secs(meta.get("total_s"))),
+                "prior": checks(meta, "prior_", PRIOR_STATUSES),
+                "replies": checks(meta, "reply_", REPLY_KINDS),
+                "ac": meta["ac"] if meta.get("ac") in AC_SKIPS else checks(meta, "ac_", AC_STATUSES),
+                "url": r["url"],
+            })
+    return sorted(rows, key=lambda x: x["at"])
+
+
+# 256-colour codes: the terminal theme mutes the basic ANSI palette.
+COLOURS = {"APPROVED": 34, "CHANGES_REQUESTED": 196, "COMMENTED": 178, "DISMISSED": 244}
+EVENT_SHORT = {"APPROVED": "approve", "CHANGES_REQUESTED": "changes", "COMMENTED": "comment-only", "DISMISSED": "dismissed"}
+
+
+def paint(text, code, on):
+    return f"\033[38;5;{code}m{text}\033[0m" if on and code else text
+
+
+def print_table(rows, colour):
+    head = ["when", "PR", "author", "tool", "rnd", "mode", "result", "inl", "srcB", "src", "fan", "A", "B", "total", "PR now", "title"]
+    body = []
+    for r in rows:
+        event = EVENT_SHORT.get(r["event"], r["event"].lower())
+        if r["downgraded"]:
+            event += "*"
+        body.append([
+            r["at"].astimezone().strftime("%m-%d %H:%M"),
+            f"{r['repo'].split('/')[-1]}#{r['number']}",
+            r["author"],
+            r["tool"],
+            f"{r['round']}/{r['rounds']}",
+            r["mode"],
+            (event, COLOURS.get(r["event"])),
+            str(r["inline"]),
+            r["source_b"],
+            "-" if r["sources"] is None else str(r["sources"]),
+            "✓" if r["fanout"] else "",
+            fmt_secs(r["a_s"]),
+            fmt_secs(r["b_s"]),
+            fmt_secs(r["total_s"]),
+            r["pr_state"].lower(),
+            r["title"][:60],
+        ])
+    text = lambda c: c[0] if isinstance(c, tuple) else c
+    widths = [max(len(h), *(len(text(row[i])) for row in body)) for i, h in enumerate(head)]
+    print("  ".join(h.ljust(w) for h, w in zip(head, widths)).rstrip())
+    for row in body:
+        cells = []
+        for c, w in zip(row, widths):
+            if isinstance(c, tuple):
+                cells.append(paint(c[0].ljust(w), c[1], colour))
+            else:
+                cells.append(c.ljust(w))
+        print("  ".join(cells).rstrip())
+
+
+def tally_dict(values):
+    counts = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    return counts
+
+
+def tally(values):
+    counts = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    return ", ".join(f"{k} {n}" for k, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+def timing(label, values):
+    vals = [v for v in values if v is not None]
+    if not vals:
+        return f"  {label:<14}-"
+    return (f"  {label:<14}median {fmt_secs(int(statistics.median(vals)))}  "
+            f"avg {fmt_secs(int(statistics.mean(vals)))}  max {fmt_secs(max(vals))}  (n={len(vals)})")
+
+
+def cf_tally(rows):
+    """The conflict-fix check's outcomes, re-approvals first: {label: count}."""
+    label = lambda c: "re-approved" if c == "conflict-fix" else c.replace("ineligible-", "ineligible: ")
+    order = {"conflict-fix": 0, "not": 1, "unclear": 2}
+    seen = sorted((r["cf"] for r in rows if r.get("cf")), key=lambda c: (order.get(c, 3), c))
+    return {label(c): n for c, n in tally_dict(seen).items()}
+
+
+def legacy_waits(rows):
+    """Reviews with no gate stamp whose total was too long to be all review."""
+    return sum(r.get("gate_s") is None and (r.get("total_s") or 0) > LEGACY_WAIT_CAP for r in rows)
+
+
+def print_summary(rows, days, self_runs=()):
+    prs = {(r["repo"], r["number"]) for r in rows}
+    tooled = [r for r in rows if r["tool"] not in ("no-tool", "handoff")]
+    print(f"Last {days} days: {len(rows)} reviews on {len(prs)} PRs")
+    # A dismissed review (usually a stale approval after a push) no longer says
+    # what its verdict was, so it is left out of the results line.
+    print(f"  results       {tally(EVENT_SHORT[r['event']] for r in rows if r['event'] in EVENT_SHORT and r['event'] != 'DISMISSED')}")
+    print(f"  tool          {tally(r['tool'] for r in rows)}")
+    print(f"  authors       {tally(r['author'] for r in rows)}")
+    # Rounds per PR count every review you have posted on it, including any
+    # before the window, so a PR first reviewed last week still shows its loops.
+    rounds = {}
+    for r in rows:
+        rounds[(r["repo"], r["number"])] = r["rounds"]
+    rereviewed = sum(n > 1 for n in rounds.values())
+    print(f"  re-reviewed   {rereviewed} of {len(rounds)} PRs, {sum(r['round'] > 1 for r in rows)} re-reviews in the window")
+    print(f"  rounds/PR     {', '.join(f'{k}x {v}' for k, v in sorted(tally_dict(rounds.values()).items()))}"
+          f"  (max {max(rounds.values())}, mean {statistics.mean(rounds.values()):.1f})")
+    if tooled:
+        # Only reviews carrying the prr-meta marker (2026-10-08 on) recorded
+        # these; older ones are counted in a note rather than as "-".
+        metered = [r for r in tooled if r["mode"] != "-"]
+        no_tool = sum(r["tool"] == "no-tool" for r in rows)
+        if len(metered) < len(tooled):
+            print(f"  (mode, security, fan-out and timings: {len(metered)} review{'' if len(metered) == 1 else 's'} recorded them;"
+                  f" {len(tooled) - len(metered)} older ones predate the marker"
+                  + (f"; {no_tool} completed without prr" if no_tool else "") + ")")
+        if metered:
+            print(f"  mode          {tally(r['mode'] for r in metered)}")
+            print(f"  security (B)  {tally(r['source_b'] for r in metered)}")
+            print(f"  sources       {sources_text(sources_tally(r['sources'] for r in metered))}")
+            print(f"  fan-out       {sum(r['fanout'] for r in metered)} of {len(metered)} ran in a multi-PR fan-out pane."
+                  + (f" {len(tooled) - len(metered)} ran before this metric existed." if len(metered) < len(tooled) else ""))
+        downgraded = sum(r["downgraded"] for r in rows)
+        if downgraded:
+            print(f"  downgraded    {downgraded} auto APPROVE -> comment (marked *)")
+        cf = cf_tally(rows)
+        if cf:
+            print(f"  conflict fix  {', '.join(f'{k} {v}' for k, v in cf.items())}")
+        print(f"  inline        {sum(r['inline'] for r in rows)} comments")
+        for key, label in timing_rows(tooled):
+            print(timing(label, [r[key] for r in tooled]))
+        legacy = legacy_waits(tooled)
+        if legacy:
+            print(f"  ({legacy} older review{'' if legacy == 1 else 's'} waited at the gate over"
+                  f" {LEGACY_WAIT_CAP // 3600}h and predate the split; left out of \"to gate\")")
+    c = check_totals(rows)
+    if c["prior"]["reviews"]:
+        p = c["prior"]
+        print(f"  findings      {', '.join(f'{k} {p[k]}' for k in PRIOR_STATUSES)}"
+              f"  (earlier findings, over {p['reviews']} re-review{'' if p['reviews'] == 1 else 's'})")
+    if c["replies"]["reviews"]:
+        rp = c["replies"]
+        print(f"  replies       {', '.join(f'{k} {rp[k]}' for k in REPLY_KINDS)}  (author replies to those findings)")
+    if c["ac"]["reviews"] or any(c["ac"]["skipped"].values()):
+        a = c["ac"]
+        print(f"  criteria      {', '.join(f'{k} {a[k]}' for k in AC_STATUSES)}"
+              f"  (over {a['reviews']} review{'' if a['reviews'] == 1 else 's'})")
+        if any(a["skipped"].values()):
+            print(f"  not checked   {skipped_text(a['skipped'])}")
+    print_self_reviews_plain(self_runs)
+
+
+SOURCE_B_OUTCOMES = ("returned", "rereview", "skipped-prose", "timeout", "failed", "stubbed")
+SOURCE_LABELS = (("3", "3-source"), ("2", "2-source"), ("1", "1-source"), ("0", "re-review"))
+
+
+def sources_of(mode, source_b, source_c):
+    """How many review passes returned: A always, plus B and C when they did.
+    A re-review runs none (0). None before the prr-meta marker existed."""
+    if mode in (None, "-"):
+        return None
+    if mode == "re-review":
+        return 0
+    return 1 + (source_b == "returned") + (source_c == "returned")
+
+
+def sources_tally(values):
+    counts = tally_dict(str(v) for v in values if v is not None)
+    return {label: counts.get(k, 0) for k, label in SOURCE_LABELS}
+
+
+def sources_text(counts):
+    return ", ".join(f"{label} {n}" for label, n in counts.items() if n) or "-"
+
+
+RUN_LOG = os.environ.get("PRR_RUN_LOG") or os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "prr", "runs.jsonl")
+
+
+def local_self_reviews(since, repo):
+    """Self-reviews from prr's local run log: they post nothing, so GitHub
+    never sees them. Only this machine's runs."""
+    if RUN_LOG == "off" or not os.path.exists(RUN_LOG):
+        return []
+    runs = []
+    with open(RUN_LOG) as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+                at = datetime.fromisoformat(r["at"].replace("Z", "+00:00"))
+            except (ValueError, KeyError, TypeError):
+                continue
+            if r.get("mode") != "self-review" or at < since or (repo and r.get("repo") != repo):
+                continue
+            runs.append({**r, "at": at, "review_s": review_secs(r.get("gate_s"), r.get("total_s"))})
+    return runs
+
+
+def self_review_data(runs):
+    def stats(key):
+        vals = [r.get(key) for r in runs if isinstance(r.get(key), int)]
+        if not vals:
+            return {"n": 0, "avg": None, "median": None, "max": None}
+        return {"n": len(vals), "avg": int(statistics.mean(vals)),
+                "median": int(statistics.median(vals)), "max": max(vals)}
+    return {
+        "runs": len(runs),
+        "prs": len({(r.get("repo"), r.get("number")) for r in runs}),
+        "sources": sources_tally(r.get("sources") for r in runs),
+        "c_started_not_done": sum(r.get("c", {}).get("started", False) and not r.get("c", {}).get("done", False) for r in runs),
+        "timings": {"source_a": stats("a_s"), "source_b": stats("b_s"), "source_c": stats("c_s"),
+                    "to_gate": stats("review_s"), "your_call": stats("wait_s"), "total": stats("total_s")},
+        "log": RUN_LOG,
+    }
+
+
+def print_self_reviews_plain(self_runs):
+    if not self_runs:
+        return
+    d = self_review_data(list(self_runs))
+    print(f"Self-reviews (local log, this machine): {d['runs']} run{'' if d['runs'] == 1 else 's'}"
+          f" on {d['prs']} PR{'' if d['prs'] == 1 else 's'}")
+    print(f"  sources       {sources_text(d['sources'])}"
+          + (f"  ({d['c_started_not_done']} with Source C started but not returned)" if d["c_started_not_done"] else ""))
+    for key, label in timing_rows(self_runs):
+        print(timing(label, [r.get(key) for r in self_runs]))
+
+
+def summary_data(rows, days, since, login, self_runs=()):
+    """Everything the dashboard shows, at full detail, for --json. Times are
+    in seconds; null where nothing was recorded."""
+    verdicts = [r for r in rows if r["event"] in EVENT_SHORT and r["event"] != "DISMISSED"]
+    tooled = [r for r in rows if r["tool"] not in ("no-tool", "handoff")]
+    metered = [r for r in tooled if r["mode"] != "-"]
+    rounds = {f"{r['repo']}#{r['number']}": r["rounds"] for r in rows}
+    per_day = {}
+    for r in rows:
+        d = r["at"].astimezone().date().isoformat()
+        per_day[d] = per_day.get(d, 0) + 1
+
+    def stats(key):
+        vals = [r[key] for r in metered if r[key] is not None]
+        if not vals:
+            return {"n": 0, "avg": None, "median": None, "max": None}
+        return {"n": len(vals), "avg": int(statistics.mean(vals)),
+                "median": int(statistics.median(vals)), "max": max(vals)}
+
+    source_b = {k: 0 for k in SOURCE_B_OUTCOMES}
+    for r in metered:
+        source_b[r["source_b"]] = source_b.get(r["source_b"], 0) + 1
+    return {
+        "user": login,
+        "window_days": days,
+        "since": since.isoformat(),
+        "reviews": len(rows),
+        "prs": len(rounds),
+        "results": tally_dict(EVENT_SHORT[r["event"]] for r in verdicts),
+        "dismissed": len(rows) - len(verdicts),
+        "dismissed_not_rereviewed": sum(r["event"] == "DISMISSED" and r["round"] == r["rounds"] for r in rows),
+        "inline_comments": sum(r["inline"] for r in rows),
+        "tools": tally_dict(r["tool"] for r in rows),
+        "authors": tally_dict(r["author"] for r in rows),
+        "activity": dict(sorted(per_day.items())),
+        "rounds": {
+            "rereviewed_prs": sum(n > 1 for n in rounds.values()),
+            "rereviews": sum(r["round"] > 1 for r in rows),
+            "per_pr": {str(k): v for k, v in sorted(tally_dict(rounds.values()).items())},
+            "avg": round(statistics.mean(rounds.values()), 2) if rounds else None,
+            "max": max(rounds.values(), default=None),
+        },
+        "recorded": len(metered),
+        "predate_marker": len(tooled) - len(metered),
+        "modes": tally_dict(r["mode"] for r in metered),
+        "source_b": source_b,
+        "sources": sources_tally(r["sources"] for r in metered),
+        "self_reviews": self_review_data(list(self_runs)),
+        "fanout": sum(r["fanout"] for r in metered),
+        "downgraded": sum(r["downgraded"] for r in rows),
+        "reapproved_conflict_fix": sum(r["reapproved"] for r in rows),
+        "conflict_fix": cf_tally(rows),
+        "timings": {"source_a": stats("a_s"), "source_b": stats("b_s"), "source_c": stats("c_s"),
+                    "to_gate": stats("review_s"), "your_call": stats("wait_s"), "total": stats("total_s"),
+                    "legacy_waits_left_out": legacy_waits(metered)},
+        "checks": check_totals(rows),
+    }
+
+
+# --- dashboard (default on a terminal) -------------------------------------
+# Truecolor when the terminal says so, else the nearest xterm-256 colour; both
+# bypass the theme's muted basic-ANSI palette. --plain or a pipe gets the text
+# summary above.
+TRUECOLOR = os.environ.get("COLORTERM", "") in ("truecolor", "24bit")
+VIOLET, FUCHSIA, CYAN = (167, 139, 250), (232, 121, 249), (103, 232, 249)
+GREEN, RED, AMBER = (74, 222, 128), (248, 113, 113), (251, 191, 36)
+TEXT, DIM, FAINT = (228, 228, 231), (140, 140, 155), (70, 70, 85)
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+SPARKS = "▁▂▃▄▅▆▇█"
+
+
+def fg(rgb, text, bold=False):
+    r, g, b = rgb
+    code = f"38;2;{r};{g};{b}" if TRUECOLOR else f"38;5;{16 + 36 * round(r / 51) + 6 * round(g / 51) + round(b / 51)}"
+    return f"\033[{'1;' if bold else ''}{code}m{text}\033[0m"
+
+
+def mix(a, b, t):
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def gradient(text, a=VIOLET, b=FUCHSIA, bold=False):
+    n = max(len(text) - 1, 1)
+    return "".join(fg(mix(a, b, i / n), ch, bold) for i, ch in enumerate(text))
+
+
+def vlen(text):
+    return len(ANSI_RE.sub("", text))
+
+
+def pad(text, width):
+    return text + " " * max(width - vlen(text), 0)
+
+
+def bar(value, top, width, a=VIOLET, b=FUCHSIA):
+    """A gradient bar with eighth-block precision, on a faint track."""
+    eighths = round(width * 8 * value / top) if top else 0
+    full, part = divmod(eighths, 8)
+    cells = "█" * full + (" ▏▎▍▌▋▊▉"[part] if part else "")
+    filled = "".join(fg(mix(a, b, i / max(width - 1, 1)), c) for i, c in enumerate(cells))
+    return filled + fg(FAINT, "·" * (width - len(cells)))
+
+
+def section(title, width, extra=""):
+    label = f" {title} "
+    tail = f" {extra} " if extra else ""
+    rule = max(width - len(label) - len(tail) - 2, 0)
+    return fg(FAINT, "──") + gradient(label, VIOLET, CYAN, bold=True) + fg(FAINT, "─" * rule) + fg(DIM, tail)
+
+
+def chart(counts, width, colours=None, rows=4, by_count=True):
+    """Bars for the biggest keys, at most `rows` lines, each padded to `width`."""
+    items = sorted(counts.items(), key=lambda kv: -kv[1]) if by_count else list(counts.items())
+    if len(items) > rows:
+        rest = items[rows - 1:]
+        items = items[:rows - 1] + [(f"+{len(rest)} more", sum(n for _, n in rest))]
+    label_w = min(max(len(str(k)) for k, _ in items) + 1, 14)
+    top = max(n for _, n in items)
+    bar_w = max(width - label_w - 6, 6)
+    out = []
+    for key, n in items:
+        a, b = (colours or {}).get(key, (VIOLET, FUCHSIA))
+        line = f" {fg(TEXT, str(key)[:label_w - 1].ljust(label_w))}{bar(n, top, bar_w, a, b)}{fg(TEXT, str(n).rjust(4), bold=True)}"
+        out.append(pad(line, width))
+    return out
+
+
+def side_by_side(left, right, width):
+    for i in range(max(len(left), len(right))):
+        l = left[i] if i < len(left) else " " * width
+        r = right[i] if i < len(right) else ""
+        print(pad(l, width) + "  " + r)
+
+
+def timeline_bar(vals, scale, width):
+    """From 0:00: solid to the average, dashed on to the slowest, blank after. Source B
+    starts in the background right after setup, as A does, so every row is
+    anchored at zero; the gap at the end of "to gate" is the synthesis and drafting."""
+    med, hi = int(statistics.mean(vals)), max(vals)
+    pos = lambda v: min(round((width - 1) * v / scale), width - 1) if scale else 0
+    m, b = pos(med), pos(hi)
+    cells = []
+    for i in range(width):
+        if i == m:
+            cells.append(fg(FUCHSIA, "◆", bold=True))
+        elif i < m:
+            cells.append(fg(mix(VIOLET, CYAN, i / max(m, 1)), "━"))
+        elif i <= b:
+            cells.append(fg(DIM, "╌"))
+        else:
+            cells.append(" ")
+    return "".join(cells)
+
+
+SKIP_WORDS = {"no-ticket": "no ticket", "no-criteria": "no criteria", "unread": "ticket unread"}
+
+
+def skipped_parts(skipped):
+    return [(k, skipped[k], f"{skipped[k]} {SKIP_WORDS[k]}") for k in AC_SKIPS if skipped[k]]
+
+
+def skipped_text(skipped):
+    return ", ".join(text for _, _, text in skipped_parts(skipped))
+
+
+def check_line(label, counts, outcomes, good, what):
+    # `good` names the statuses that count toward the headline.
+    """One stacked bar of statuses, a headline, then the legend on the next line."""
+    total = sum(counts[k] for k, _, _ in outcomes)
+    stack_w, stack, done, cells = 26, "", 0, 0
+    for key, _, colour in outcomes:
+        done += counts[key]
+        upto = round(stack_w * done / total) if total else 0
+        stack += fg(colour, "█" * (upto - cells))
+        cells = upto
+    stack += fg(FAINT, "·" * (stack_w - cells))
+    ok = sum(counts[k] for k in good)  # a moot finding needs no more work either
+    head = (" " + fg(DIM, label.ljust(9)) + stack + "  "
+            + fg(GREEN if ok == total else AMBER, f"{ok} of {total}", bold=True) + fg(DIM, f" {what}"))
+    legend = "  ".join(f"{fg(colour, '●')} {fg(TEXT, name)} {fg(FUCHSIA, str(counts[key]), bold=True)}"
+                       for key, name, colour in outcomes)
+    return head + "\n" + " " * 10 + legend
+
+
+def print_dashboard(rows, days, since, verbose=False):
+    # Laid out for an 80x24 terminal: 78 columns, about 22 lines.
+    width = min(shutil.get_terminal_size((80, 24)).columns, 80) - 2
+    col = (width - 2) // 2
+    prs = {(r["repo"], r["number"]) for r in rows}
+    verdicts = [r for r in rows if r["event"] in EVENT_SHORT and r["event"] != "DISMISSED"]
+    approved = sum(r["event"] == "APPROVED" for r in verdicts)
+    tooled = [r for r in rows if r["tool"] not in ("no-tool", "handoff")]
+    metered = [r for r in tooled if r["mode"] != "-"]
+    rounds = {(r["repo"], r["number"]): r["rounds"] for r in rows}
+    stale = sum(r["event"] == "DISMISSED" and r["round"] == r["rounds"] for r in rows)
+
+    # Header: title in the top border, the headline numbers inside.
+    title = " " + gradient("◆ prrstat", bold=True) + fg(DIM, f" · last {days} days") + " "
+    stamp = " " + fg(DIM, datetime.now().strftime("%a %b %d %H:%M")) + " "
+    print(fg(VIOLET, "╭─") + title + fg(VIOLET, "─" * (width - 4 - vlen(title) - vlen(stamp))) + stamp + fg(VIOLET, "─╮"))
+    cards = [(str(len(rows)), "reviews", VIOLET), (str(len(prs)), "PRs", FUCHSIA),
+             (f"{round(100 * approved / len(verdicts)) if verdicts else 0}%", "approved", GREEN),
+             (str(sum(r["inline"] for r in rows)), "inline comments", CYAN)]
+    line = "   ".join(fg(c, big, bold=True) + " " + fg(DIM, what) for big, what, c in cards)
+    print(fg(VIOLET, "│") + " " + pad(line, width - 3) + fg(VIOLET, "│"))
+    print(fg(VIOLET, "╰" + "─" * (width - 2) + "╯"))
+
+    # Reviews per day, grouped into multi-day buckets when the window is long.
+    today = datetime.now().astimezone().date()
+    span = [today - timedelta(days=i) for i in range(days - 1, -1, -1)]
+    per_day = {d: 0 for d in span}
+    for r in rows:
+        d = r["at"].astimezone().date()
+        if d in per_day:
+            per_day[d] += 1
+    room = 36
+    group = -(-len(span) // room)
+    buckets = [sum(per_day[d] for d in span[i:i + group]) for i in range(0, len(span), group)]
+    step = max(1, room // (2 * len(buckets)))
+    top = max(buckets) or 1
+    spark = "".join(fg(mix(VIOLET, FUCHSIA, n / top), (SPARKS[min(round(7 * n / top), 7)] if n else "·") * step)
+                    for n in buckets)
+    busiest = max(per_day, key=per_day.get)
+    unit = "day" if group == 1 else f"{group} days"
+    print(f" {fg(DIM, 'activity')}  {spark}  {fg(DIM, 'peak')} {fg(TEXT, str(max(per_day.values())), bold=True)}"
+          f"{fg(DIM, ' on ' + busiest.strftime('%a %b %d') + f'  (per {unit})')}")
+
+    # Two columns of bar charts.
+    side_by_side(
+        # Dismissed reviews have lost their verdict, so this chart skips them.
+        # Only the ones you never followed with another review are worth a
+        # mention: a push landed after your verdict and you never saw it.
+        [section("RESULTS", col, f"{stale} not re-reviewed" if stale else "")]
+        + chart(tally_dict(EVENT_SHORT[r["event"]] for r in verdicts), col, {
+            "approve": (GREEN, mix(GREEN, CYAN, 0.6)),
+            "changes": (RED, mix(RED, FUCHSIA, 0.5)),
+            "comment-only": (AMBER, mix(AMBER, RED, 0.4))}),
+        # prr-auto's policies fold into one "auto" row unless --verbose.
+        [section("TOOL", col)] + chart(tally_dict(
+            r["tool"] if verbose else r["tool"].split(":")[0] for r in rows), col), col)
+    rereviewed = sum(n > 1 for n in rounds.values())
+    round_counts = {f"{k} round{'s' if k > 1 else ''}": v for k, v in sorted(tally_dict(rounds.values()).items())}
+    side_by_side(
+        [section("AUTHORS", col)] + chart(tally_dict(r["author"] for r in rows), col,
+                                           {a: (CYAN, VIOLET) for a in {r["author"] for r in rows}},
+                                           rows=len(rows) if verbose else 4),
+        [section("ROUNDS", col, f"{rereviewed}/{len(rounds)} re-reviewed")]
+        + chart(round_counts, col, {k: (VIOLET, mix(VIOLET, FUCHSIA, i / 2)) for i, k in enumerate(round_counts)},
+                by_count=False), col)
+
+    if metered:
+        print(section("HOW THEY RAN", width, f"{len(metered)} recorded"))
+        modes = tally_dict({"full": "full", "re": "re-review", "self": "self"}.get(r["mode"], r["mode"]) for r in metered)
+        # A watcher's review also runs in a pane; it is not a fan-out you asked for.
+        fanned = sum(r["fanout"] and not r["trigger"] for r in metered)
+        gauge = (fg(FUCHSIA, "●" * fanned) + fg(FAINT, "○" * (len(metered) - fanned))
+                 if len(metered) <= 21 else bar(fanned, len(metered), 12))
+        print(pad(" " + fg(DIM, "mode     ") + fg(DIM, " · ").join(
+            f"{fg(TEXT, k)} {fg(FUCHSIA, str(v), bold=True)}" for k, v in modes.items()), 39)
+              + fg(DIM, "fan-out ") + gauge + " " + fg(TEXT, f"{fanned} of {len(metered)}", bold=True))
+        started = tally_dict(r["trigger"] or "by hand" for r in metered)
+        if len(started) > 1 or "by hand" not in started:
+            print(" " + fg(DIM, "started  ") + fg(DIM, " · ").join(
+                f"{fg(TEXT, k)} {fg(FUCHSIA, str(v), bold=True)}" for k, v in started.items()))
+
+        # What happened to Source B, as one stacked bar plus a legend.
+        outcomes = [("returned", "both", GREEN), ("rereview", "re-review", CYAN),
+                    ("skipped-prose", "docs", DIM), ("timeout", "timeout", RED),
+                    ("failed", "failed", mix(RED, AMBER, 0.4)), ("stubbed", "stub", mix(RED, FUCHSIA, 0.5)),
+                    ("unknown", "unknown", FAINT)]
+        sec = tally_dict(r["source_b"] for r in metered)
+        if not verbose:
+            # A stubbed agent delivered nothing either, so it counts as failed
+            # unless --verbose asks for the split.
+            sec["failed"] = sec.get("failed", 0) + sec.pop("stubbed", 0)
+            outcomes = [o for o in outcomes if o[0] != "stubbed"]
+        stack_w = 26
+        stack, done, cells = "", 0, 0
+        for key, _, colour in outcomes:
+            # Round the running total, not each segment, so the bar always fills.
+            done += sec.get(key, 0)
+            upto = round(stack_w * done / len(metered))
+            stack += fg(colour, "█" * (upto - cells))
+            cells = upto
+        full = len(metered) - sec.get("rereview", 0)
+        both = sec.get("returned", 0)
+        print(" " + fg(DIM, "security ") + stack + "  " + fg(GREEN if both == full else AMBER, f"{both} of {full}", bold=True)
+              + fg(DIM, " full reviews had both passes"))
+        # Every outcome is listed, zeros included, so it is clear they are tracked.
+        # "unknown" only appears when something unrecognised was recorded.
+        legend = [f"{fg(colour, '●')} {fg(TEXT, label)} {fg(FUCHSIA, str(sec.get(key, 0)), bold=True)}"
+                  for key, label, colour in outcomes if key != "unknown" or sec.get(key)]
+        # Two spaces between entries, one if that would overflow (--verbose
+        # adds a sixth).
+        sep = "  " if 10 + sum(vlen(e) for e in legend) + 2 * (len(legend) - 1) <= width else " "
+        print(" " * 10 + sep.join(legend))
+        src = sources_tally(r["sources"] for r in metered)
+        print(" " + fg(DIM, "sources  ") + fg(DIM, " · ").join(
+            f"{fg(TEXT, label)} {fg(FUCHSIA, str(n), bold=True)}" for label, n in src.items()))
+        downgraded = sum(r["downgraded"] for r in rows)
+        if downgraded:
+            print(" " * 10 + fg(AMBER, f"{downgraded} auto approve -> comment", bold=True))
+        cf = cf_tally(rows)
+        if cf:
+            print(" " + fg(DIM, "conflict ") + fg(DIM, " · ").join(
+                f"{fg(TEXT, k)} {fg(GREEN if k == 're-approved' else FUCHSIA, str(v), bold=True)}"
+                for k, v in cf.items()))
+
+        # The rails share one scale, so the wait at the gate (hours when a
+        # review lands overnight) is a line of its own, not a rail.
+        series = [(label, [r[key] for r in metered if r[key] is not None])
+                  for key, label in timing_rows(metered) if key != "wait_s"]
+        scale = max((max(vs) for _, vs in series if vs), default=0)
+        print(section("TIMINGS", width, f"from start, scale 0:00 to {fmt_secs(scale)}"))
+        rail_w = width - 11 - 45
+        for name, vals in series:
+            if not vals:
+                print(f" {fg(TEXT, name.ljust(9))}{fg(FAINT, '-')}")
+                continue
+            print(f" {fg(TEXT, name.ljust(9))}{timeline_bar(vals, scale, rail_w)}  "
+                  f"{fg(FUCHSIA, '◆', bold=True)}{fg(FUCHSIA, fmt_secs(int(statistics.mean(vals))).rjust(5), bold=True)}"
+                  f"{fg(DIM, ' avg ')}{fg(TEXT, fmt_secs(int(statistics.median(vals))).rjust(5))}{fg(DIM, ' med  ╌')}"
+                  f"{fg(TEXT, fmt_secs(max(vals)).rjust(5))}{fg(DIM, ' max')}"
+                  f"{fg(DIM, f'  n={len(vals)}'.ljust(7))}")
+        waits = [r["wait_s"] for r in metered if r["wait_s"] is not None]
+        if waits:
+            print(f" {fg(TEXT, 'your call'.ljust(9))} " + fg(DIM, "gate to post  ")
+                  + fg(FUCHSIA, fmt_secs(int(statistics.median(waits))), bold=True) + fg(DIM, " med · ")
+                  + fg(TEXT, fmt_secs(int(statistics.mean(waits)))) + fg(DIM, " avg · ")
+                  + fg(TEXT, fmt_secs(max(waits))) + fg(DIM, f" max  n={len(waits)}"))
+        legacy = legacy_waits(metered)
+        if legacy:
+            print(" " * 11 + fg(DIM, f"{legacy} older, waited {LEGACY_WAIT_CAP // 3600}h+ at the gate: not in \"to gate\""))
+
+    else:
+        print(section("HOW THEY RAN · TIMINGS", width))
+        print(" " + fg(DIM, "nothing recorded yet: needs reviews posted by prr from 2026-10-08 on"))
+
+    # The finding and ticket checks, shown only once some review recorded them.
+    c = check_totals(rows)
+    skipped = c["ac"]["skipped"]
+    if c["prior"]["reviews"] or c["ac"]["reviews"] or any(skipped.values()):
+        nr, na = c["prior"]["reviews"], c["ac"]["reviews"]
+        # Not Jev: the same kind of typed calls, made by prr itself, for free.
+        print(section("JEB (Just Evidence, Buddy)", width, f"{nr} re-review{'' if nr == 1 else 's'} · {na} with criteria"))
+        if c["prior"]["reviews"] and not any(c["prior"][k] for k in PRIOR_STATUSES):
+            print(" " + fg(DIM, "findings ") + fg(DIM, "none to check: the earlier reviews had no open findings"))
+        elif c["prior"]["reviews"]:
+            p = c["prior"]
+            print(check_line("findings", p, [("fixed", "fixed", GREEN), ("partly", "partly", AMBER),
+                                             ("open", "open", RED), ("moot", "moot", DIM),
+                                             ("unclear", "unclear", VIOLET)], ("fixed", "moot"),
+                             "earlier findings resolved"))
+        if c["replies"]["reviews"] and any(c["replies"][k] for k in REPLY_KINDS):
+            rp = c["replies"]
+            kinds = [("fixed", GREEN), ("deferred", CYAN), ("disagrees", RED), ("question", AMBER), ("none", DIM)]
+            print(" " + fg(DIM, "replies".ljust(9)) + "  ".join(
+                f"{fg(colour, '●')} {fg(TEXT, k)} {fg(FUCHSIA, str(rp[k]), bold=True)}" for k, colour in kinds))
+        if c["ac"]["reviews"]:
+            print(check_line("criteria", c["ac"], [("done", "done", GREEN), ("partly", "partly", AMBER),
+                                                   ("missing", "missing", RED), ("unclear", "unclear", VIOLET)],
+                             ("done",), "ticket criteria done"))
+        if any(skipped.values()):
+            # An unread ticket is a gap in the review, so it is the one that stands out.
+            parts = [fg(AMBER if k == "unread" and n else DIM, text)
+                     for k, n, text in skipped_parts(skipped)]
+            print(" " + fg(DIM, "skipped".ljust(9)) + fg(DIM, " · ").join(parts))
+
+    notes = []
+    if len(metered) < len(tooled):
+        notes.append(f"{len(tooled) - len(metered)} reviews predate prr metadata")
+    no_tool = sum(r["tool"] == "no-tool" for r in rows)
+    if no_tool:
+        notes.append(f"{no_tool} review{'' if no_tool == 1 else 's'} completed without prr")
+    if notes:
+        print(" " + fg(FAINT, "· ") + fg(DIM, " · ".join(notes)))
+
+
+# --- --usage: who on the team runs prr, from the markers on everyone's reviews ---
+
+USAGE_QUERY = """
+query($q: String!, $after: String) {
+  search(query: $q, type: ISSUE, first: 25, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number
+        author { login }
+        reviews(first: 100) {
+          nodes {
+            state submittedAt body
+            author { __typename login }
+            comments(first: 50) { totalCount nodes { replyTo { id } } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+# Where prr's commits live, to tell how far behind a recorded version is.
+PRR_UPSTREAM = os.environ.get("PRR_UPSTREAM", "sjwoodr/prr")
+
+
+def current_repo():
+    try:
+        return gh_json(["repo", "view", "--json", "nameWithOwner"])["nameWithOwner"]
+    except subprocess.CalledProcessError:
+        sys.exit("prrstat --usage: not in a GitHub repo here; pass --repo OWNER/REPO")
+
+
+def usage_search(repo, since):
+    q = f"is:pr repo:{repo} updated:>={since:%Y-%m-%d}"
+    after, prs = None, []
+    while True:
+        args = ["api", "graphql", "-f", f"query={USAGE_QUERY}", "-f", f"q={q}"]
+        if after:
+            args += ["-f", f"after={after}"]
+        page = gh_json(args)["data"]["search"]
+        prs += [n for n in page["nodes"] if n]
+        if not page["pageInfo"]["hasNextPage"]:
+            return prs
+        after = page["pageInfo"]["endCursor"]
+
+
+def usage_rows(prs, since):
+    """Every human review in the window, on someone else's PR, classified."""
+    rows = []
+    for pr in prs:
+        pr_author = (pr["author"] or {}).get("login")
+        for r in pr["reviews"]["nodes"]:
+            who = r["author"] or {}
+            if who.get("__typename") != "User" or who.get("login") == pr_author or not counts_as_review(r):
+                continue  # bots (Copilot included), self-comments, thread replies, handoffs
+            at = datetime.fromisoformat(r["submittedAt"].replace("Z", "+00:00"))
+            if at < since:
+                continue
+            tool, meta = classify(r["body"] or "")
+            rows.append({
+                "login": who["login"], "number": pr["number"], "at": at, "event": r["state"],
+                "inline": r["comments"]["totalCount"], "tool": tool,
+                "mode": {"full-review": "full", "re-review": "re"}.get(meta.get("mode"), meta.get("mode")),
+                "source_b": meta.get("source_b"), "fanout": meta.get("fanout") == "1",
+                "total_s": secs(meta.get("total_s")), "version": meta.get("v"),
+                "jeb": "ac" in meta or "prior_fixed" in meta,
+            })
+    return rows
+
+
+def upstream_versions():
+    """(latest short sha on prr's default branch, a cache for how far behind others are)."""
+    try:
+        head = gh_json(["api", f"repos/{PRR_UPSTREAM}/commits/HEAD"])["sha"][:7]
+    except subprocess.CalledProcessError:
+        return None, {}
+    return head, {}
+
+
+def behind(version, head, cache):
+    """How a recorded version relates to prr's default branch:
+    an int  - on it, that many commits behind (0 = latest);
+    "fork"  - not a prr commit at all: a fork or an unpushed local commit;
+    "off"   - a prr commit that is not on the default branch (a branch, or a
+              fork's commit GitHub serves through prr's fork network);
+    None    - nothing to tell (no version, or prr's repo unreachable)."""
+    if not version or not head:
+        return None
+    sha = version.rstrip("+")
+    if sha not in cache:
+        if sha == head:
+            cache[sha] = 0
+        else:
+            try:
+                cmp = gh_json(["api", f"repos/{PRR_UPSTREAM}/compare/{sha}...{head}"])
+                status = cmp.get("status")
+                cache[sha] = cmp["ahead_by"] if status in ("ahead", "identical") else "off"
+            except subprocess.CalledProcessError as e:
+                # 404: GitHub has no such commit in prr (or its fork network).
+                cache[sha] = "fork" if "404" in (e.stderr or "") or "No commit found" in (e.stderr or "") else None
+    return cache[sha]
+
+
+def usage_people(rows, head, cache):
+    people = {}
+    for r in rows:
+        p = people.setdefault(r["login"], {"login": r["login"], "reviews": 0, "prr": 0, "auto": 0,
+                                           "prs": set(), "approved": 0, "inline": 0, "full": 0, "re": 0,
+                                           "fanout": 0, "both": 0, "jeb": 0, "totals": [], "versions": {},
+                                           "last": None})
+        p["reviews"] += 1
+        if r["tool"] in ("no-tool", "handoff"):
+            continue
+        p["prr"] += 1
+        p["auto"] += r["tool"].startswith("auto")
+        p["prs"].add(r["number"])
+        p["approved"] += r["event"] == "APPROVED"
+        p["inline"] += r["inline"]
+        p["full"] += r["mode"] == "full"
+        p["re"] += r["mode"] == "re"
+        p["fanout"] += r["fanout"]
+        p["both"] += r["source_b"] == "returned"
+        p["jeb"] += r["jeb"]
+        if r["total_s"] is not None:
+            p["totals"].append(r["total_s"])
+        v = r["version"] or "-"
+        p["versions"][v] = p["versions"].get(v, 0) + 1
+        if p["last"] is None or r["at"] > p["last"][0]:
+            p["last"] = (r["at"], r["version"])
+    out = []
+    for p in people.values():
+        latest = p["last"][1] if p["last"] else None
+        out.append({**p, "prs": len(p["prs"]), "latest_version": latest,
+                    "behind": behind(latest, head, cache),
+                    "median_total_s": int(statistics.median(p["totals"])) if p["totals"] else None})
+    # prr users first (most reviews), then the reviewers who never ran it.
+    return sorted(out, key=lambda p: (-p["prr"], -p["reviews"], p["login"]))
+
+
+def version_text(p, short=False):
+    v, b = p["latest_version"], p["behind"]
+    if short and p["prr"] and v:
+        # The dashboard's narrow form: e87dad6 ok | -3 | off-main | fork (+ = edited).
+        tag = {0: "ok", "fork": "fork", "off": "off-main", None: "?"}.get(b, f"-{b}")
+        return f"{v} {tag}"
+    if not p["prr"]:
+        return "-"
+    if not v:
+        return "unstamped"
+    edited = ", edited" if v.endswith("+") else ""
+    if b == "fork":
+        return f"{v} (not in prr: fork{edited})"
+    if b == "off":
+        return f"{v} (off main{edited})"
+    if b is None:
+        return f"{v} (?{edited})"
+    return f"{v} ({'latest' if b == 0 else f'{b} behind'}{edited})"
+
+
+def usage_table(people, width=None):
+    """The per-reviewer table as lines. With `width` (the dashboard) it uses short
+    headings and drops the least important columns until it fits."""
+    short = width is not None
+    head = (["reviewer", "prr", "share", "PRs", "appr", "inl", "full/re", "fan", "both", "JEB", "med", "version"]
+            if short else
+            ["reviewer", "prr", "of all", "PRs", "approve", "inl/rev", "full/re", "fan", "both", "JEB", "median", "version"])
+    body = []
+    for p in people:
+        n = p["prr"]
+        pct = lambda k: f"{round(100 * p[k] / n)}%" if n else "-"
+        body.append([p["login"], str(n), f"{round(100 * n / p['reviews'])}%", str(p["prs"]) if n else "-",
+                     pct("approved"), f"{p['inline'] / n:.1f}" if n else "-",
+                     f"{p['full']}/{p['re']}" if n else "-", str(p["fanout"]) if n else "-",
+                     f"{p['both']}/{p['full']}" if n else "-", str(p["jeb"]) if n else "-",
+                     fmt_secs(p["median_total_s"]) if n else "-", version_text(p, short)])
+    keep = list(range(len(head)))
+    fit = lambda: sum(max(len(head[i]), *(len(row[i]) for row in body)) for i in keep) + 2 * (len(keep) - 1)
+    for drop in ("fan", "JEB", "PRs", "both", "inl"):
+        if not short or fit() <= width:
+            break
+        keep.remove(head.index(drop))
+    widths = {i: max(len(head[i]), *(len(row[i]) for row in body)) for i in keep}
+    lines = ["  ".join(head[i].ljust(widths[i]) for i in keep).rstrip()]
+    lines += ["  ".join(row[i].ljust(widths[i]) for i in keep).rstrip() for row in body]
+    return lines
+
+
+USAGE_NOTES = ("A self-review posts nothing, so it never shows here. Reviews from before a "
+               "marker existed show '-' for what it records; 'unstamped' means prr from before "
+               "the version field (v=) was added.")
+
+
+def usage_summary(rows, people, head, repo, days, hide_auto):
+    users = [p for p in people if p["prr"]]
+    prr_reviews = sum(p["prr"] for p in users)
+    print(f"prr usage in {repo}, last {days} days")
+    print(f"  {len(users)} of {len(people)} reviewers ran prr: {prr_reviews} of {len(rows)} reviews "
+          f"({round(100 * prr_reviews / len(rows)) if rows else 0}%)")
+    print(f"  latest prr: {head or 'unknown'} ({PRR_UPSTREAM})")
+    print()
+    for line in usage_table(people):
+        print("  " + line)
+    autos = sum(p["auto"] for p in users)
+    if autos and not hide_auto:
+        print(f"\n  {autos} of those prr reviews were unattended (prr-auto).")
+    print("\n  " + USAGE_NOTES)
+
+
+def usage_dashboard(rows, people, head, cache, repo, days, hide_auto):
+    width = min(shutil.get_terminal_size((80, 24)).columns, 80) - 2  # laid out for 80 columns, like the main dashboard
+    lines = usage_table(people, width - 1)
+    users = [p for p in people if p["prr"]]
+    prr_reviews = sum(p["prr"] for p in users)
+    title = " " + gradient("◆ prrstat --usage", bold=True) + fg(DIM, f" · {repo} · last {days} days") + " "
+    stamp = " " + fg(DIM, datetime.now().strftime("%a %b %d %H:%M")) + " "
+    print(fg(VIOLET, "╭─") + title + fg(VIOLET, "─" * max(width - 4 - vlen(title) - vlen(stamp), 0)) + stamp + fg(VIOLET, "─╮"))
+    cards = [(f"{len(users)}/{len(people)}", "reviewers use prr", VIOLET),
+             (str(prr_reviews), "prr reviews", FUCHSIA),
+             (f"{round(100 * prr_reviews / len(rows)) if rows else 0}%", "of all reviews", GREEN),
+             (str(sum(p["prs"] for p in users)), "PRs", CYAN)]
+    line = "   ".join(fg(c, big, bold=True) + " " + fg(DIM, what) for big, what, c in cards)
+    print(fg(VIOLET, "│") + " " + pad(line, width - 3) + fg(VIOLET, "│"))
+    print(fg(VIOLET, "╰" + "─" * (width - 2) + "╯"))
+
+    print(section("WHO", width, f"latest prr {head or '?'}"))
+    print(" " + fg(DIM, lines[0]))
+    for p, text in zip(people, lines[1:]):
+        if not p["prr"]:
+            colour = FAINT
+        elif p["behind"] == 0:
+            colour = TEXT
+        elif p["behind"] in ("fork", "off"):
+            colour = RED
+        else:
+            colour = AMBER  # behind, or a version that can't be placed
+        name, rest = text[:len(p["login"])], text[len(p["login"]):]
+        print(" " + fg(CYAN if p["prr"] else FAINT, name, bold=bool(p["prr"])) + fg(colour, rest))
+
+    if users:
+        print(section("ADOPTION", width, "share of each reviewer's reviews run with prr"))
+        col_w = max(len(p["login"]) for p in people) + 1
+        bar_w = max(width - col_w - 14, 10)
+        for p in people:
+            share = p["prr"] / p["reviews"]
+            print(" " + fg(TEXT, p["login"].ljust(col_w)) + bar(share, 1, bar_w, VIOLET, GREEN)
+                  + fg(TEXT, f"{round(100 * share):>4}%", bold=True) + fg(DIM, f" {p['prr']}/{p['reviews']}"))
+
+        versions = {}
+        for p in users:
+            for v, n in p["versions"].items():
+                versions[v] = versions.get(v, 0) + n
+        print(section("VERSIONS", width, "every prr review in the window"))
+        colours = {}
+        for v in versions:
+            b = behind(v, head, cache) if v != "-" else None
+            colours[v] = (GREEN, CYAN) if b == 0 else (RED, FUCHSIA) if b in ("fork", "off") else (AMBER, RED)
+        tag = lambda v: ("unstamped" if v == "-" else
+                         v + {"fork": " fork", "off": " off-main"}.get(behind(v, head, cache), ""))
+        labels = {v: tag(v) for v in versions}
+        for l in chart({labels[v]: n for v, n in versions.items()}, width,
+                       {labels[v]: c for v, c in colours.items()}, rows=6):
+            print(l)
+
+    autos = sum(p["auto"] for p in users)
+    notes = [f"{autos} unattended (prr-auto)"] if autos and not hide_auto else []
+    print(" " + fg(FAINT, "· ") + fg(DIM, " · ".join(notes + ["self-reviews post nothing, so they never show"])))
+    print(" " + fg(FAINT, "· ") + fg(DIM, "version: ok latest · -N behind · + edited · fork = not prr's"))
+
+
+def usage_main(a):
+    repo = a.repo or current_repo()
+    since = datetime.now(timezone.utc) - timedelta(days=a.days)
+    rows = usage_rows(usage_search(repo, since), since)
+    if a.hide_auto:
+        for r in rows:
+            if r["tool"].startswith("auto"):
+                r["tool"] = "prr"
+    head, cache = upstream_versions()
+    people = usage_people(rows, head, cache)
+    if a.hide_auto:
+        for p in people:
+            p["auto"] = 0
+    if a.json:
+        print(json.dumps({"repo": repo, "days": a.days, "since": since.isoformat(), "latest_prr": head,
+                          "upstream": PRR_UPSTREAM, "reviews": len(rows),
+                          "reviewers": [{k: v for k, v in p.items() if k not in ("totals", "last")}
+                                        for p in people]}, indent=2))
+        return
+    if not rows:
+        print(f"No reviews in {repo} in the last {a.days} days.")
+        return
+    if sys.stdout.isatty() and not a.plain:
+        usage_dashboard(rows, people, head, cache, repo, a.days, a.hide_auto)
+    else:
+        usage_summary(rows, people, head, repo, a.days, a.hide_auto)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Stats for the PR reviews you posted recently.")
+    ap.add_argument("--days", type=int, default=7, help="window in days (default 7)")
+    ap.add_argument("--repo", help="limit to one OWNER/REPO")
+    ap.add_argument("--json", action="store_true", help="the summary as JSON (-v adds every review)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="list every review before the summary")
+    ap.add_argument("--plain", action="store_true", help="plain text summary, no colour")
+    ap.add_argument("--hide-auto", action="store_true", help="count prr-auto reviews as prr, for sharing")
+    ap.add_argument("--usage", action="store_true",
+                    help="who on the team runs prr in this repo (or --repo), with versions")
+    a = ap.parse_args()
+    if a.days < 1:
+        ap.error("--days must be at least 1")
+    if a.usage:
+        usage_main(a)
+        return
+
+    since = datetime.now(timezone.utc) - timedelta(days=a.days)
+    login = gh_json(["api", "user"])["login"]
+    rows = rows_for(search(login, since, a.repo), since, login)
+    if a.hide_auto:
+        for r in rows:
+            if r["tool"].startswith("auto"):
+                r["tool"] = "prr"
+            r["downgraded"] = False
+
+    self_runs = local_self_reviews(since, a.repo)
+    if a.json:
+        out = summary_data(rows, a.days, since, login, self_runs)
+        if a.verbose:
+            out["review_list"] = [{**r, "at": r["at"].isoformat()} for r in rows]
+        print(json.dumps(out, indent=2))
+        return
+    if not rows:
+        print(f"No reviews by {login} in the last {a.days} days.")
+        print_self_reviews_plain(self_runs)
+        return
+    if a.verbose:
+        print_table(rows, sys.stdout.isatty())
+        print()
+    if sys.stdout.isatty() and not a.plain:
+        print_dashboard(rows, a.days, since, a.verbose)
+        print_self_reviews_plain(self_runs)
+    else:
+        print_summary(rows, a.days, self_runs)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"prrstat: gh failed: {e.stderr.strip()}")
