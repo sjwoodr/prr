@@ -59,7 +59,7 @@ def listed_hosts(env=os.environ):
 
 def tea_config():
     """tea's config file: $XDG_CONFIG_HOME, then macOS's Application Support
-    (where tea's xdg library puts it there), then ~/.config."""
+    (where tea's xdg library puts it), then ~/.config."""
     home = os.path.expanduser("~")
     paths = [os.path.join(d, "tea", "config.yml") for d in (
         os.environ.get("XDG_CONFIG_HOME") or "",

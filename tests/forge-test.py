@@ -160,17 +160,32 @@ expect("latest per context is the highest id, not the first listed", {"gate": "s
 r = fg.status_to_check_run({"status": "skipped"})
 expect("skipped reads as a completed check run", ("completed", "skipped"), (r["status"], r["conclusion"]))
 
-# --- tea's config: macOS keeps it in Application Support ----------------------------
-with tempfile.TemporaryDirectory() as home:
-    d = os.path.join(home, "Library", "Application Support", "tea")
-    os.makedirs(d)
-    with open(os.path.join(d, "config.yml"), "w") as f:
-        f.write("logins:\n  - name: x\n    url: https://git.example.com\n    token: t0k\n")
-    saved = {k: os.environ.pop(k, None) for k in ("HOME", "XDG_CONFIG_HOME")}
-    os.environ["HOME"] = home
-    expect("the tea token is found under Application Support", "t0k", fg.tea_token("git.example.com"))
-    os.environ.pop("HOME")
-    os.environ.update({k: v for k, v in saved.items() if v is not None})
+# --- tea's config: $XDG_CONFIG_HOME, then Application Support, then ~/.config -------
+def tea_token_with(*dirs, xdg=False):
+    """The token found with a tea config in each of dirs (relative to a fresh
+    HOME), each holding its own dir as the token."""
+    with tempfile.TemporaryDirectory() as home:
+        for d in dirs:
+            os.makedirs(os.path.join(home, d, "tea"))
+            with open(os.path.join(home, d, "tea", "config.yml"), "w") as f:
+                f.write(f"logins:\n  - name: x\n    url: https://git.example.com\n    token: {d.replace(' ', '_')}\n")
+        saved = {k: os.environ.pop(k, None) for k in ("HOME", "XDG_CONFIG_HOME")}
+        os.environ["HOME"] = home
+        if xdg:
+            os.environ["XDG_CONFIG_HOME"] = os.path.join(home, "xdg")
+        try:
+            return fg.tea_token("git.example.com")
+        finally:
+            for k in ("HOME", "XDG_CONFIG_HOME"):
+                os.environ.pop(k, None)
+            os.environ.update({k: v for k, v in saved.items() if v is not None})
+
+
+apps = "Library/Application Support"
+expect("the tea token is found under Application Support", apps.replace(" ", "_"), tea_token_with(apps))
+expect("$XDG_CONFIG_HOME wins over the others", "xdg", tea_token_with("xdg", apps, ".config", xdg=True))
+expect("~/.config is used when Application Support has none", ".config", tea_token_with(".config"))
+expect("Application Support wins over ~/.config", apps.replace(" ", "_"), tea_token_with(apps, ".config"))
 
 # --- Slack matching: GitHub unchanged, Forgejo only when listed ---------------------
 text = "Two PRs: <https://github.com/acme/widgets/pull/12> and <https://git.example.com/acme/widgets/pulls/13>"
