@@ -836,9 +836,10 @@ def print_dashboard(rows, days, since, verbose=False):
     rereviewed = sum(n > 1 for n in rounds.values())
     round_counts = {f"{k} round{'s' if k > 1 else ''}": v for k, v in sorted(tally_dict(rounds.values()).items())}
     side_by_side(
+        # Six names, then "+N more" (a seventh shows itself rather than "+1 more").
         [section("AUTHORS", col)] + chart(tally_dict(r["author"] for r in rows), col,
                                            {a: (CYAN, VIOLET) for a in {r["author"] for r in rows}},
-                                           rows=len(rows) if verbose else 4),
+                                           rows=len(rows) if verbose else 7),
         [section("ROUNDS", col, f"{rereviewed}/{len(rounds)} re-reviewed")]
         + chart(round_counts, col, {k: (VIOLET, mix(VIOLET, FUCHSIA, i / 2)) for i, k in enumerate(round_counts)},
                 by_count=False), col)
