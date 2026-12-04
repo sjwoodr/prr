@@ -12,6 +12,7 @@ SPDX-License-Identifier: MIT
 import importlib.util
 import os
 import sys
+import tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 
@@ -149,6 +150,27 @@ expect("user: full_name -> name", {"login": "ann", "name": "Ann Lee"}, fg.gh_use
 expect("listed hosts are trimmed and lowercased", ["git.example.com", "other.example"],
        fg.listed_hosts({"PRR_FORGEJO_HOSTS": " Git.Example.com, other.example ,"}))
 expect("no variable, no hosts", [], fg.listed_hosts({}))
+
+# --- commit statuses: latest per context, skipped is done ---------------------------
+# As the forge lists them: newest first, but a same-second pending after its success.
+st = [{"id": 143, "status": "pending", "context": "gate"}, {"id": 145, "status": "success", "context": "gate"},
+      {"id": 147, "status": "skipped", "context": "ota"}, {"id": 5, "status": "pending", "context": "ota"}]
+expect("latest per context is the highest id, not the first listed", {"gate": "success", "ota": "skipped"},
+       {s["context"]: s["status"] for s in fg.latest_statuses(st)})
+r = fg.status_to_check_run({"status": "skipped"})
+expect("skipped reads as a completed check run", ("completed", "skipped"), (r["status"], r["conclusion"]))
+
+# --- tea's config: macOS keeps it in Application Support ----------------------------
+with tempfile.TemporaryDirectory() as home:
+    d = os.path.join(home, "Library", "Application Support", "tea")
+    os.makedirs(d)
+    with open(os.path.join(d, "config.yml"), "w") as f:
+        f.write("logins:\n  - name: x\n    url: https://git.example.com\n    token: t0k\n")
+    saved = {k: os.environ.pop(k, None) for k in ("HOME", "XDG_CONFIG_HOME")}
+    os.environ["HOME"] = home
+    expect("the tea token is found under Application Support", "t0k", fg.tea_token("git.example.com"))
+    os.environ.pop("HOME")
+    os.environ.update({k: v for k, v in saved.items() if v is not None})
 
 # --- Slack matching: GitHub unchanged, Forgejo only when listed ---------------------
 text = "Two PRs: <https://github.com/acme/widgets/pull/12> and <https://git.example.com/acme/widgets/pulls/13>"
