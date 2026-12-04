@@ -30,7 +30,8 @@
 #   PRR_FANOUT               must be "tmux" (the router sets this); test-mode bypasses it
 #   PRR_FANOUT_TIMEOUT_MINS  global wall-clock cap; default 240 (4h); 0 = no cap
 #   PRR_FANOUT_TERMINAL      force a terminal, skipping auto-detection (a binary on
-#                            Linux, an app name on macOS e.g. iTerm / Ghostty / WezTerm)
+#                            Linux, an app name on macOS e.g. iTerm / Ghostty / WezTerm / Warp;
+#                            unset on macOS, Warp comes first when you started from it)
 #   PRR_FANOUT_GEOMETRY      spawned window size as COLSxROWS; default 160x50, or 120x40 for one PR
 #   PRR_FANOUT_GEOMETRY_SINGLE  the one-PR size, overriding the above
 #
@@ -87,9 +88,11 @@ term_bundle=""   # macOS: bundle id, when we can resolve one (see the spawn belo
 if [[ "$os" == "Darwin" ]]; then
   # macOS apps are not on PATH, so `command -v` cannot see them the way the Linux
   # branch does. Ask LaunchServices instead: `id of app` resolves a bundle id
-  # WITHOUT launching the app. iTerm2 first, since someone who installed it is
-  # almost certainly using it over the built-in; Terminal.app always exists and is
-  # the guaranteed fallback.
+  # WITHOUT launching the app. Warp first when you started from it ($TERM_PROGRAM;
+  # other terminals there are not trusted to run the .command, so they keep the
+  # order below), then iTerm2, since someone who installed it is almost certainly
+  # using it over the built-in; Terminal.app always exists and is the guaranteed
+  # fallback.
   #
   # Keep the BUNDLE ID, not the name, and spawn with `open -b`. LaunchServices is
   # lenient about names (both "iTerm" and "iTerm2" resolve to com.googlecode.iterm2)
@@ -102,7 +105,9 @@ if [[ "$os" == "Darwin" ]]; then
   if [[ -n "$term" ]]; then
     term_bundle="$(probe_bundle "$term")"
   else
-    for t in iTerm iTerm2 Terminal; do
+    here=""
+    [[ "${TERM_PROGRAM:-}" == "WarpTerminal" ]] && here=Warp
+    for t in $here iTerm iTerm2 Terminal; do
       b="$(probe_bundle "$t")"
       [[ -n "$b" ]] && { term="$t"; term_bundle="$b"; break; }
     done
@@ -191,6 +196,25 @@ OSA
       spawned=1
     else
       echo "$TAG: iTerm2 AppleScript spawn failed (see $spawnlog); falling back to 'open'." >&2
+    fi
+  fi
+
+  # Warp: a new TAB in the current window, not a window. A spawned window stays
+  # open once its last tab closes, while a tab closes when its shell exits, so
+  # the batch cleans up after itself. The warp:// URIs cannot run a command, so
+  # prr writes a Tab Config (one fixed file, overwritten each run, so "prr
+  # fan-out" stays listed in Warp's + menu) that attaches and then exits. It
+  # skips the .command and its resize escape, which would resize your window.
+  if [[ "$spawned" -eq 0 && "$term_bundle" == dev.warp.Warp* ]]; then
+    tcdir="$HOME/.warp/tab_configs"
+    [[ "$term_bundle" == *Preview* ]] && tcdir="$HOME/.warp-preview/tab_configs"
+    if mkdir -p "$tcdir" \
+      && printf 'name = "prr fan-out"\n\n[[panes]]\nid = "main"\ntype = "terminal"\ncommands = ["%s; exit"]\n' \
+           "$attach" > "$tcdir/prr-fanout.toml" \
+      && open "warp://tab_config/prr-fanout" 2>"$spawnlog"; then
+      spawned=1
+    else
+      echo "$TAG: Warp tab config spawn failed (see $spawnlog); falling back to 'open'." >&2
     fi
   fi
 
