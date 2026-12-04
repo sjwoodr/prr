@@ -31,7 +31,7 @@
 #   PRR_FANOUT_TIMEOUT_MINS  global wall-clock cap; default 240 (4h); 0 = no cap
 #   PRR_FANOUT_TERMINAL      force a terminal, skipping auto-detection (a binary on
 #                            Linux, an app name on macOS e.g. iTerm / Ghostty / WezTerm / Warp;
-#                            unset on macOS, the terminal you started from comes first)
+#                            unset on macOS, Warp comes first when you started from it)
 #   PRR_FANOUT_GEOMETRY      spawned window size as COLSxROWS; default 160x50, or 120x40 for one PR
 #   PRR_FANOUT_GEOMETRY_SINGLE  the one-PR size, overriding the above
 #
@@ -88,10 +88,11 @@ term_bundle=""   # macOS: bundle id, when we can resolve one (see the spawn belo
 if [[ "$os" == "Darwin" ]]; then
   # macOS apps are not on PATH, so `command -v` cannot see them the way the Linux
   # branch does. Ask LaunchServices instead: `id of app` resolves a bundle id
-  # WITHOUT launching the app. The terminal this was started from comes first
-  # ($TERM_PROGRAM, when it names a macOS app we know), then iTerm2, since someone
-  # who installed it is almost certainly using it over the built-in; Terminal.app
-  # always exists and is the guaranteed fallback.
+  # WITHOUT launching the app. Warp first when you started from it ($TERM_PROGRAM;
+  # other terminals there are not trusted to run the .command, so they keep the
+  # order below), then iTerm2, since someone who installed it is almost certainly
+  # using it over the built-in; Terminal.app always exists and is the guaranteed
+  # fallback.
   #
   # Keep the BUNDLE ID, not the name, and spawn with `open -b`. LaunchServices is
   # lenient about names (both "iTerm" and "iTerm2" resolve to com.googlecode.iterm2)
@@ -104,10 +105,8 @@ if [[ "$os" == "Darwin" ]]; then
   if [[ -n "$term" ]]; then
     term_bundle="$(probe_bundle "$term")"
   else
-    case "${TERM_PROGRAM:-}" in
-      WarpTerminal) here=Warp ;; iTerm.app) here=iTerm ;; Apple_Terminal) here=Terminal ;;
-      WezTerm) here=WezTerm ;; ghostty) here=Ghostty ;; *) here="" ;;
-    esac
+    here=""
+    [[ "${TERM_PROGRAM:-}" == "WarpTerminal" ]] && here=Warp
     for t in $here iTerm iTerm2 Terminal; do
       b="$(probe_bundle "$t")"
       [[ -n "$b" ]] && { term="$t"; term_bundle="$b"; break; }

@@ -522,9 +522,9 @@ Tune (or opt out) via environment:
 - `PRR_FANOUT_TERMINAL` — force the terminal, skipping detection. On **Linux**
   the auto-detection order is `tilix`, `terminator`, `wezterm`, `kitty`,
   `gnome-terminal`, `x-terminal-emulator` (the desktop default via
-  `update-alternatives`), then `xterm`. On **macOS** the order is the terminal you
-  started from (from `$TERM_PROGRAM`: Warp, iTerm2, Terminal, WezTerm or Ghostty),
-  then **iTerm2**, then the built-in **Terminal.app** — macOS apps are not on `PATH`, so detection asks
+  `update-alternatives`), then `xterm`. On **macOS** the order is **Warp** when you
+  started from it (`$TERM_PROGRAM` is `WarpTerminal`), then **iTerm2**, then the
+  built-in **Terminal.app** — macOS apps are not on `PATH`, so detection asks
   LaunchServices (`osascript -e 'id of app "iTerm"'`), which resolves a bundle id
   without launching anything. Set this to any app name (e.g. `Ghostty`, `WezTerm`,
   `Alacritty`) to override. **iTerm2 is driven through AppleScript**
