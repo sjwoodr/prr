@@ -522,8 +522,9 @@ Tune (or opt out) via environment:
 - `PRR_FANOUT_TERMINAL` — force the terminal, skipping detection. On **Linux**
   the auto-detection order is `tilix`, `terminator`, `wezterm`, `kitty`,
   `gnome-terminal`, `x-terminal-emulator` (the desktop default via
-  `update-alternatives`), then `xterm`. On **macOS** the order is **iTerm2**, then
-  the built-in **Terminal.app** — macOS apps are not on `PATH`, so detection asks
+  `update-alternatives`), then `xterm`. On **macOS** the order is the terminal you
+  started from (from `$TERM_PROGRAM`: Warp, iTerm2, Terminal, WezTerm or Ghostty),
+  then **iTerm2**, then the built-in **Terminal.app** — macOS apps are not on `PATH`, so detection asks
   LaunchServices (`osascript -e 'id of app "iTerm"'`), which resolves a bundle id
   without launching anything. Set this to any app name (e.g. `Ghostty`, `WezTerm`,
   `Alacritty`) to override. **iTerm2 is driven through AppleScript**
@@ -538,7 +539,13 @@ Tune (or opt out) via environment:
   needs macOS Automation permission for iTerm2 on first use (detection does not —
   `id of app` only queries LaunchServices without controlling the app); if it is
   denied or iTerm2's AppleScript support is off, prr falls back to `open`
-  automatically.
+  automatically. **Warp** gets a new **tab** in the current window instead: its
+  `warp://` URIs cannot run a command, so prr writes a Tab Config
+  (`~/.warp/tab_configs/prr-fanout.toml`, overwritten each run, so "prr fan-out"
+  stays in Warp's `+` menu) that attaches and exits, and opens it with
+  `warp://tab_config/prr-fanout`. The tab closes when the panes finish; a new
+  window would stay open after its last tab closed. No resize escape is sent, so
+  `PRR_FANOUT_GEOMETRY` does not apply to Warp.
 - `PRR_FANOUT_GEOMETRY` — size of the spawned window as `COLSxROWS`; default
   `160x50`, or `120x40` when there is only one PR (`/prr bg <PR>`).
   On Linux it is applied via the terminal's geometry flag
