@@ -541,11 +541,12 @@ Tune (or opt out) via environment:
   denied or iTerm2's AppleScript support is off, prr falls back to `open`
   automatically. **Warp** gets a new **tab** in the current window instead: its
   `warp://` URIs cannot run a command, so prr writes a Tab Config
-  (`~/.warp/tab_configs/prr-fanout.toml`, overwritten each run, so "prr fan-out"
-  stays in Warp's `+` menu) that attaches and exits, and opens it with
-  `warp://tab_config/prr-fanout`. The tab closes when the panes finish; a new
-  window would stay open after its last tab closed. No resize escape is sent, so
-  `PRR_FANOUT_GEOMETRY` does not apply to Warp.
+  (`~/.warp/tab_configs/prr-fanout-<pid>.toml`, removed when the batch ends)
+  that attaches and exits, and opens it with `warp://tab_config/prr-fanout-<pid>`.
+  The tab closes when the panes finish; a new window would stay open after its
+  last tab closed. No resize escape is sent, so `PRR_FANOUT_GEOMETRY` does not
+  apply to Warp. If no client attaches within 10 seconds, prr falls back to `open`, whose tab
+  stays open after the batch, since Warp runs the `.command` inside its own shell.
 - `PRR_FANOUT_GEOMETRY` — size of the spawned window as `COLSxROWS`; default
   `160x50`, or `120x40` when there is only one PR (`/prr bg <PR>`).
   On Linux it is applied via the terminal's geometry flag

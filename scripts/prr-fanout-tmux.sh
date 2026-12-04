@@ -79,8 +79,8 @@ for r in "${refs[@]}"; do numbers+=("$(prnum "$r")"); done
 for n in "${numbers[@]}"; do rm -f "/tmp/prr-fanout-${n}.result"; done
 
 # --- pick a terminal ---------------------------------------------------------
-# macOS: iTerm2 when it is installed, else the built-in Terminal.app;
-# PRR_FANOUT_TERMINAL overrides both (best-effort, see the spawn below). Linux:
+# macOS: Warp when you started from it, then iTerm2 when it is installed, else
+# the built-in Terminal.app; PRR_FANOUT_TERMINAL overrides all three (best-effort, see the spawn below). Linux:
 # tilix, terminator, wezterm, kitty, gnome-terminal, x-terminal-emulator (the
 # desktop default via update-alternatives), xterm; PRR_FANOUT_TERMINAL forces a
 # binary.
@@ -88,9 +88,9 @@ term_bundle=""   # macOS: bundle id, when we can resolve one (see the spawn belo
 if [[ "$os" == "Darwin" ]]; then
   # macOS apps are not on PATH, so `command -v` cannot see them the way the Linux
   # branch does. Ask LaunchServices instead: `id of app` resolves a bundle id
-  # WITHOUT launching the app. Warp first when you started from it ($TERM_PROGRAM;
-  # other terminals there are not trusted to run the .command, so they keep the
-  # order below), then iTerm2, since someone who installed it is almost certainly
+  # WITHOUT launching the app. Warp first when you started from it (only Warp is
+  # read from $TERM_PROGRAM; nobody has tried the .command in the others), then
+  # iTerm2, since someone who installed it is almost certainly
   # using it over the built-in; Terminal.app always exists and is the guaranteed
   # fallback.
   #
@@ -202,19 +202,31 @@ OSA
   # Warp: a new TAB in the current window, not a window. A spawned window stays
   # open once its last tab closes, while a tab closes when its shell exits, so
   # the batch cleans up after itself. The warp:// URIs cannot run a command, so
-  # prr writes a Tab Config (one fixed file, overwritten each run, so "prr
-  # fan-out" stays listed in Warp's + menu) that attaches and then exits. It
-  # skips the .command and its resize escape, which would resize your window.
+  # prr writes a Tab Config that attaches and then exits. It is named per run,
+  # so two batches started together cannot both read the second one's file,
+  # and removed when this script exits. It skips the resize escape, which would
+  # resize your window.
+  #
+  # `open` returning 0 only means the URL was handed to Warp, which can ignore
+  # it (an older build) or close the tab at once (a failed attach). So wait for
+  # tmux to see a client, and fall back to `open` when none shows up.
   if [[ "$spawned" -eq 0 && "$term_bundle" == dev.warp.Warp* ]]; then
     tcdir="$HOME/.warp/tab_configs"
     [[ "$term_bundle" == *Preview* ]] && tcdir="$HOME/.warp-preview/tab_configs"
+    tcname="prr-fanout-$$"
+    trap 'rm -f "$tcdir/$tcname.toml"' EXIT
     if mkdir -p "$tcdir" \
-      && printf 'name = "prr fan-out"\n\n[[panes]]\nid = "main"\ntype = "terminal"\ncommands = ["%s; exit"]\n' \
-           "$attach" > "$tcdir/prr-fanout.toml" \
-      && open "warp://tab_config/prr-fanout" 2>"$spawnlog"; then
-      spawned=1
-    else
-      echo "$TAG: Warp tab config spawn failed (see $spawnlog); falling back to 'open'." >&2
+      && printf 'name = "prr fan-out %s"\n\n[[panes]]\nid = "main"\ntype = "terminal"\ncommands = ["%s; exit"]\n' \
+           "$$" "$attach" > "$tcdir/$tcname.toml" \
+      && open "warp://tab_config/$tcname" 2>"$spawnlog"; then
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [[ -n "$(tmux list-clients -t "$session" 2>/dev/null)" ]] && { spawned=1; break; }
+        sleep 1
+      done
+    fi
+    if [[ "$spawned" -eq 0 ]]; then
+      echo "$TAG: Warp did not attach through its tab config (see $spawnlog); falling back to 'open'." >&2
+      printf '#!/bin/sh\nexec %s\n' "$attach" > "$cmdfile"   # no resize escape: Warp opens it as a tab
     fi
   fi
 
