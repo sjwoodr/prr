@@ -289,7 +289,12 @@ def main(argv):
                             opts.get("--me", ""), opts.get("--head", ""))
         with open(f"/tmp/pr-{number}-auto.json", "w") as f:
             json.dump(facts, f, indent=1)
-        print(describe(facts, os.path.dirname(here)))
+        # merge-only lets nothing past the gate but R0's re-approval, which
+        # SKILL.md covers in full (setup's `conflict fix:` block starts it), so
+        # it prints no block and the run reads no auto.md: the same run as the
+        # older PRR_REAPPROVE_CONFLICT_FIX=1. The facts above still record it.
+        if facts["level"] != "merge-only":
+            print(describe(facts, os.path.dirname(here)))
         return 0
     if argv[:1] == ["rule"] and len(argv) == 3:
         number = argv[1]

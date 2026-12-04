@@ -61,6 +61,26 @@ out = subprocess.run([sys.executable, os.path.join(scripts, "auto_policy.py"), "
                      capture_output=True, text=True, env={**os.environ, "PRR_AUTO_POLICY": "full"})
 eq(out.stdout.split(), ["comment", "argument"], "the level command prints level and source")
 
+
+def setup_output(level, n=999989):
+    """What setup-review.sh shows for a level, and whether the facts were written."""
+    for name in os.listdir("/tmp"):
+        if name.startswith(f"pr-{n}-"):
+            os.remove(os.path.join("/tmp", name))
+    with open(f"/tmp/pr-{n}-mode", "w") as fh:
+        fh.write("full-review\n")
+    r = subprocess.run([sys.executable, os.path.join(scripts, "auto_policy.py"), "setup", str(n),
+                        "--level", level, "--me", "me", "--head", "h"], capture_output=True, text=True)
+    written = os.path.exists(f"/tmp/pr-{n}-auto.json")
+    for name in (f"pr-{n}-mode", f"pr-{n}-auto.json"):
+        if os.path.exists(os.path.join("/tmp", name)):
+            os.remove(os.path.join("/tmp", name))
+    return r.stdout, written
+
+
+eq(setup_output("merge-only"), ("", True), "merge-only records its facts but prints no block (no auto.md)")
+eq(setup_output("hybrid")[0].startswith("auto policy:"), True, "hybrid prints the block")
+
 # --- small change ------------------------------------------------------------
 f = lambda path, a=1, d=0: {"path": path, "additions": a, "deletions": d}
 env = {}

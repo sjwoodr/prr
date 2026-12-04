@@ -58,7 +58,9 @@ setup as `--auto=<level>`): from `merge-only` (re-approving a push that only
 merged the base branch or resolved conflicts, R0) up to `full` (no gate).
 When setup prints an `auto policy:` block, read `auto.md` in this skill's
 directory before the review; it says what may skip the gate, and the scripts
-refuse anything else. With no such block, everything goes through the gate.
+refuse anything else. With no such block, everything goes through the gate
+except R0's re-approval, which needs setup's `conflict fix:` block (printed
+at `merge-only` and above) to say `candidate: yes`.
 This is not the bundled `/review` skill.
 
 Two bundled scripts handle the deterministic mechanics (setup, posting,

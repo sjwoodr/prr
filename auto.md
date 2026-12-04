@@ -44,7 +44,8 @@ argue with or route around: post it through the gate instead.
 
 **merge-only:** only R0. When R0 classifies the push as a merge or conflict
 fix, post the re-approval as R0 says, with `"gate": "auto"`. Everything else
-goes through the gate as usual.
+goes through the gate as usual. Setup prints no `auto policy:` block at this
+level, since SKILL.md's R0 says all of it.
 
 **hybrid:** R0 the same way, and also any review that meets all of these:
 

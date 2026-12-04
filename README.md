@@ -656,8 +656,10 @@ nobody watches.
 
 The scripts enforce it, not the model. `setup-review.sh` records the level
 and the facts it rests on for the head under review (`/tmp/pr-<N>-auto.json`,
-from `scripts/auto_policy.py`) and prints an `auto policy:` block; only then
-does the skill read [`auto.md`](./auto.md), its instructions for this. A
+from `scripts/auto_policy.py`) and, above `merge-only`, prints an
+`auto policy:` block; only then does the skill read [`auto.md`](./auto.md),
+its instructions for this (`merge-only` needs none: SKILL.md's re-review
+section covers its one case, so it runs like any other review). A
 payload marked `"gate": "auto"` that the level and those facts do not allow
 is refused by `check-payload.py`, and nothing is posted.
 
