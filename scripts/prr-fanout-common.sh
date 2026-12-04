@@ -44,6 +44,10 @@ pane_cmd() {
     # Source C rides the same way (validated in prr-fanout.sh).
     if [[ -n "${PRR_FANOUT_SOURCE_C:-}" ]]; then source_c="${PRR_FANOUT_SOURCE_C} "; fi
     if [[ "${PRR_FANOUT_FULL:-0}" == "1" ]]; then source_c="full ${source_c}"; fi
+    # The batch's auto policy (validated in prr-fanout.sh): auto=<level>.
+    if [[ "${PRR_FANOUT_AUTO:-}" =~ ^auto=(off|merge-only|hybrid|full|comment)$ ]]; then
+      source_c="${PRR_FANOUT_AUTO} ${source_c}"
+    fi
     # PRR_FANOUT_COMMAND (validated in prr-fanout.sh) lets a skill layered on
     # prr reuse the fan-out with its own slash command.
     # PRR_AGENT_CLI names the agent binary each pane runs (default `claude`);

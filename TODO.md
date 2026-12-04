@@ -30,8 +30,6 @@ Open:
   known planted bug; also try a stronger open model (kimi-k3, glm-5.3).
 - check-payload.py, the draft lock and PRR_POST=off are worth keeping for any
   model; decide whether they go to main on their own.
-- prr-auto's beta branch carries the one line that saves drafts; keep the two
-  repos' branches in step.
 
 ## Opt-in third pass (Source C): built on beta 2026-10-14, untried
 

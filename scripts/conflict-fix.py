@@ -4,16 +4,17 @@
   conflict-fix.py <pr-number> <owner/repo> <worktree>
   conflict-fix.py --selftest
 
-Opt-in (PRR_REAPPROVE_CONFLICT_FIX=1); setup-review.sh runs it in a re-review.
-The case: you approved a PR, it later conflicted with its base branch, the
-author resolved the conflicts (a merge of the base or a rebase onto it), and
-the push dismissed your approval. Nothing you approved changed, so the
-re-review can re-approve without the gate. Whether the push really was only a
-conflict fix is the model's call (prr SKILL.md, "Re-approving a conflict
-fix"); this script gathers the facts it decides on, and the hard limits
-around that call, which no classification can override:
+Opt-in (PRR_AUTO_POLICY merge-only, hybrid or full; the older
+PRR_REAPPROVE_CONFLICT_FIX=1 means merge-only); setup-review.sh runs it in a
+re-review. The case: you approved a PR, and the author since merged its base
+branch into it or rebased onto it, resolving any conflicts; usually the push
+dismissed your approval. Nothing you approved changed, so the re-review can
+re-approve without the gate. Whether the push really was only that is the
+model's call (prr SKILL.md, "Re-approving a merge or conflict fix"); this
+script gathers the facts it decides on, and the hard limits around that call,
+which no classification can override:
 
-  - your latest review was an APPROVE that GitHub then dismissed;
+  - your latest review is an APPROVE, still standing or dismissed since;
   - no check that passed on the approved commit fails on the new head
     (running ones are ignored, and so is one that was already failing);
   - the PR touches the same files as at the approval, all of them text.
@@ -191,14 +192,20 @@ def run(number, repo, wt, tmp="/tmp"):
     # timeline and check-runs, so the conflict-fix path is GitHub-only for now.
     if os.path.exists(os.path.join(tmp, f"pr-{number}-forge")):
         return stop("forgejo", "conflict-fix re-approval is not supported on Forgejo/Gitea yet")
-    if prior.get("state") != "DISMISSED":
-        return stop("not-dismissed", f"your last review is {str(prior.get('state')).lower()}, not a dismissed approval")
-    pages = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/timeline")
-    events = [e for page in pages for e in page if e.get("event") == "review_dismissed"]
-    hit = next((e for e in reversed(events)
-                if (e.get("dismissed_review") or {}).get("review_id") == prior.get("id")), None)
-    if not hit or (hit["dismissed_review"].get("state") or "").lower() != "approved":
-        return stop("not-approval", "the dismissed review was not an approval")
+    # A repo that does not dismiss stale approvals leaves yours standing
+    # (APPROVED); one that does leaves it DISMISSED, and only the timeline
+    # says whether what it dismissed was an approval.
+    if prior.get("state") not in ("APPROVED", "DISMISSED"):
+        return stop("not-approval", f"your last review is {str(prior.get('state')).lower()}, not an approval")
+    if prior.get("state") == "DISMISSED":
+        pages = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/issues/{number}/timeline")
+        events = [e for page in pages for e in page if e.get("event") == "review_dismissed"]
+        hit = next((e for e in reversed(events)
+                    if (e.get("dismissed_review") or {}).get("review_id") == prior.get("id")), None)
+        if not hit or (hit["dismissed_review"].get("state") or "").lower() != "approved":
+            return stop("not-approval", "the dismissed review was not an approval")
+    if prior.get("commit_id") and prior.get("commit_id") == head:
+        return stop("no-push", "nothing pushed since your approval")
     if not v["approved"]:
         return stop("no-commit", "the approved commit is unknown")
 

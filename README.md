@@ -632,30 +632,81 @@ To force a full fresh review of an already-reviewed PR (say, after a major
 rework), add `full`: `/prr full <PR>`, or `/prr full C=opus <PR>` to run all
 three passes. It works in a fan-out batch too.
 
-### Re-approving a merge-conflict fix (`PRR_REAPPROVE_CONFLICT_FIX`)
+## Auto policy: posting without the gate (`PRR_AUTO_POLICY`)
 
-You approve a PR, it conflicts with main, the author resolves the conflicts,
-and the push dismisses your approval. Nothing you approved changed, yet the
-re-review waits at the gate. With `PRR_REAPPROVE_CONFLICT_FIX=1` it can
-re-approve on its own, and only in that case:
+By default every review stops at the approval gate. An auto policy lets some
+reviews post without it, from the narrowest case up to none at all:
 
-- `scripts/conflict-fix.py` checks the hard limits: your last review was an
-  approval GitHub dismissed, no check that passed then fails now (running
-  checks are ignored, and so is one already failing at your approval), and
-  the PR touches the same files.
+| `PRR_AUTO_POLICY` | posted without the gate | everything else |
+|---|---|---|
+| `off` (default) | nothing | the gate |
+| `merge-only` | an APPROVE re-approving a push that only merged the base branch or resolved conflicts with it | the gate |
+| `hybrid` | merge-only, plus an APPROVE of a re-review, or of a small change outside sensitive paths | the gate |
+| `full` | every review: APPROVE with no blockers, otherwise the findings as COMMENT or REQUEST_CHANGES | no gate |
+| `comment` | every review, never as an APPROVE | no gate |
+
+```bash
+export PRR_AUTO_POLICY=merge-only   # your own /prr runs
+```
+
+`/prr auto=<level> <PR>` overrides it for one run (and `auto=<level>` passes
+through a fan-out batch). A harness that runs prr unattended sets its own
+level per review in the environment, e.g. `PRR_AUTO_POLICY=full` for a run
+nobody watches.
+
+The scripts enforce it, not the model. `setup-review.sh` records the level
+and the facts it rests on for the head under review (`/tmp/pr-<N>-auto.json`,
+from `scripts/auto_policy.py`) and prints an `auto policy:` block; only then
+does the skill read [`auto.md`](./auto.md), its instructions for this. A
+payload marked `"gate": "auto"` that the level and those facts do not allow
+is refused by `check-payload.py`, and nothing is posted.
+
+- **Small** means at most `PRR_AUTO_SMALL_MAX_LINES` added plus deleted lines
+  (default 150), under 100 files, and no changed path matching
+  `PRR_AUTO_SENSITIVE_RE`, a case-insensitive regex whose default covers
+  auth, secrets, permissions, payments, tenancy, migrations, CI workflows,
+  Terraform, Dockerfiles and `.env` files. A small change also needs the
+  security pass (Source B) to have completed.
+- **A re-review** qualifies when something was pushed since your review and
+  the verdict is APPROVE. One whose new commits add scope you never read goes
+  to the gate, which recommends a full review.
+- **Never without the gate:** a REQUEST_CHANGES or COMMENT below `full`, a
+  thread reply (an author's question or disagreement), or anything on a
+  self-review, which posts nothing anyway.
+- **Loop cap.** `full` and `comment` post every round with nobody at the
+  gate, so after `PRR_AUTO_MAX_LOOPS` re-review loops on one PR (default 2)
+  the next run posts a short handoff note (`post-review.sh --handoff`) and
+  later runs stop, leaving the PR to a person.
+- **Recorded.** A review posted without the gate carries
+  `gate=auto auto_rule=<rule>` in its `prr-meta` marker, and the run log line
+  gets `"gate": "auto"` and `"auto_rule"` (`merge-only`, `small`, `rereview`,
+  `full`, `comment`, or `handoff`). A review that went through the gate logs
+  `"gate": "user"`. Both record `auto_policy`, the level in force.
+
+`PRR_REAPPROVE_CONFLICT_FIX=1`, the older setting, still means `merge-only`
+while `PRR_AUTO_POLICY` is unset.
+
+### The merge-only re-approval
+
+You approve a PR, then the author merges main into it (resolving any
+conflicts), and the push usually dismisses your approval. Nothing you
+approved changed, yet the re-review would wait at the gate. At `merge-only`
+and above it re-approves on its own, and only in that case:
+
+- `scripts/conflict-fix.py` checks the hard limits: your last review is an
+  approval (still standing, or dismissed by the push), something was pushed
+  since, no check that passed then fails now (running checks are ignored, and
+  so is one already failing at your approval), and the PR touches the same
+  files.
 - It replays your approved version onto the new base with a 3-way merge and
   tags each file against the new head: `clean` (identical), `resolved`
   (conflicts filled only from either side), `new-lines` or `differs`.
-- The model classifies that evidence as a conflict fix, not one, or unclear.
-  Only a conflict fix posts, as a bare APPROVE with `reapproved=conflict-fix`
-  in the `prr-meta` marker; anything else is the ordinary re-review with the
-  gate, which names the reason.
+- The model classifies that evidence as a merge or conflict fix, not one, or
+  unclear. Only a fix posts, as a bare APPROVE with
+  `reapproved=conflict-fix` in the `prr-meta` marker; anything else is the
+  ordinary re-review, which names the reason.
 - `check-payload.py` refuses such a re-approval unless the evidence found the
   PR eligible at the same head, and it carries no inline comments or replies.
-
-```bash
-export PRR_REAPPROVE_CONFLICT_FIX=1
-```
 
 ## JEB: Just Evidence, Buddy
 
@@ -1215,6 +1266,7 @@ wezterm too.)
 ```
 prr/
 ├── SKILL.md              # the workflow definition Claude follows
+├── auto.md               # the auto policy's instructions, read only when one is on
 ├── README.md             # this file
 ├── LICENSE               # MIT license
 └── scripts/
@@ -1227,7 +1279,8 @@ prr/
     ├── source-c-probes.md # self-review addendum: probes for the Claude subagent path
     ├── pass-common.sh    # shared read-only runner (pi, opencode, codex) for source-b.sh and source-c.sh
     ├── check-payload.py  # the rules post-review.sh enforces before posting
-    ├── conflict-fix.py   # opt-in: evidence for re-approving a merge-conflict fix
+    ├── auto_policy.py    # opt-in: when a review may post without the gate (PRR_AUTO_POLICY)
+    ├── conflict-fix.py   # opt-in: evidence for re-approving a merge or conflict fix
     ├── forge.py          # opt-in: Forgejo/Gitea backend, answers prr's gh calls (PRR_FORGEJO_HOSTS)
     ├── forge-env.sh      # opt-in: routes gh to forge.py for listed hosts, sourced by the scripts
     ├── forge-gh          # opt-in: forge.py for one PR, for the gh commands SKILL.md runs by hand
@@ -1246,8 +1299,9 @@ prr-local/
 
 ## Good to know
 
-- **Nothing posts without your approval.** The gate is hard, and you can edit
-  or drop any comment before posting.
+- **Nothing posts without your approval** unless you turn on an
+  [auto policy](#auto-policy-posting-without-the-gate-prr_auto_policy). The
+  gate is hard, and you can edit or drop any comment before posting.
 - Reviews post under **your** GitHub identity; `prr` is a personal reviewer's
   aid, not a bot account.
 - Each posted review ends with two hidden HTML comments. `<!-- prr -->` is how
@@ -1256,7 +1310,9 @@ prr-local/
   `+` when it has local edits; left out when prr is not a git checkout), the
   mode, what happened to the security pass (`source_b=returned`, `timeout`,
   `failed`...), whether it ran in a fan-out pane (`fanout=1`), `reapproved=conflict-fix` on a re-approval posted without the
-  gate (see above), what the conflict-fix check made of a re-review when it
+  gate (see above), `gate=auto auto_rule=<rule>` on any review posted without
+  the gate and `auto_policy=<level>` whenever an auto policy is on, what the
+  conflict-fix check made of a re-review when it
   ran (`cf=ineligible-checks`, or `cf=conflict-fix` / `not` / `unclear` with
   `cf_clean=6 cf_resolved=1 cf_new=0 cf_differs=0`), seconds per
   pass (`a_s`, `b_s`), the run split at the approval gate (`gate_s` from the
@@ -1283,7 +1339,9 @@ prr-local/
   gate, a `PRR_POST=off` trial. Every run that went through setup appends one
   JSON line to `~/.local/state/prr/runs.jsonl` (under `$XDG_STATE_HOME` when
   set): the PR, the mode, the outcome (`posted`, `not-posted`, `blocked`),
-  which sources started and finished, `sources` (1 to 3, or 0 for a re-review,
+  for a posted review whether the gate passed it (`"gate": "user"`) or the
+  auto policy did (`"gate": "auto"`, with `auto_rule`), which sources started
+  and finished, `sources` (1 to 3, or 0 for a re-review,
   which runs none), and seconds per pass. It is read from the clock stamps,
   just before cleanup removes them. Set `PRR_RUN_LOG` to another path, or to
   `off`. It is local to the machine: reviews run on another computer are in

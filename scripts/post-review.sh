@@ -5,6 +5,11 @@
 # Usage:
 #   post-review.sh [--silent] <PR-url-or-number> <payload.json> [owner/repo]
 #   post-review.sh [--silent] <PR-url-or-number>                  clean only
+#   post-review.sh --handoff <PR-url-or-number>                   loop-cap note
+#
+# --handoff posts the auto policy's handoff note (a COMMENT saying a person
+# takes it from here) and cleans up; it refuses unless setup's
+# /tmp/pr-<n>-auto.json says the PR used up its re-review loops.
 #
 # --silent is stealth mode: post the review to GitHub as normal, but send no
 # Slack signal at all. Normally inherited from setup-review.sh via the
@@ -16,8 +21,9 @@
 # later prr run recognises this as a prr review and switches to re-review, and
 # a `<!-- prr-meta ... -->` line records mode, Source B outcome and timings.
 # Optional payload fields: source_b (returned|skipped-prose|rereview|failed|
-# stubbed|timeout); source_c and source_c_model for the opt-in Source C. All
-# are stripped before posting.
+# stubbed|timeout); source_c and source_c_model for the opt-in Source C; gate
+# ("auto" for a review posted without the approval gate, which
+# check-payload.py holds to the auto policy). All are stripped before posting.
 # A full PR URL works from any directory; a bare PR number must be run from
 # inside the PR's git repo.
 #
@@ -29,10 +35,12 @@ set -euo pipefail
 # positional parsing below. Usually redundant: setup-review.sh records the
 # choice in a marker file that this script picks up on its own (see below).
 silent=0
+handoff=0
 _args=()
 for _a in "$@"; do
   case "$_a" in
     --silent|silent) silent=1 ;;
+    --handoff) handoff=1 ;;
     *) _args+=("$_a") ;;
   esac
 done
@@ -129,6 +137,14 @@ write_fanout_result() {
     "$number" "$1" "${2:-none}" "${3:-0}" > "/tmp/prr-fanout-${number}.result"
 }
 
+# The auto policy setup recorded (auto_policy.py): its level, when one is on,
+# and for a review posted without the gate, the rule that allowed it. Read
+# here, before cleanup deletes the file; gate_kind is set once a review posts.
+auto_f="/tmp/pr-${number}-auto.json"
+auto_policy="$(jq -r '.level // empty' "$auto_f" 2>/dev/null || true)"
+[[ "$auto_policy" =~ ^(merge-only|hybrid|full|comment)$ ]] || auto_policy=""
+gate_kind="" auto_rule=""
+
 stamp() { local v; v="$(cat "/tmp/pr-${number}-$1" 2>/dev/null || true)"; [[ "$v" =~ ^[0-9]+$ ]] && echo "$v"; return 0; }
 since() { [[ -n "$1" && -n "$2" ]] && echo $(($2 - $1)) || echo -; }
 # When the gate was shown: the drafts file is written just before it, so its
@@ -185,7 +201,8 @@ log_run() {
       --arg t0 "$t" --arg now "$n" \
       --arg a "$(st a-done)" --arg g "$(gate_stamp)" --arg cf "$(cf_fields "${payload:-}")" \
       --arg bs "$(st sourceb-started)" --arg bd "$(st b-done)" \
-      --arg cs "$(st sourcec-started)" --arg cd "$(st c-done)" '
+      --arg cs "$(st sourcec-started)" --arg cd "$(st c-done)" \
+      --arg gate "$gate_kind" --arg rule "$auto_rule" --arg policy "$auto_policy" '
       def num: if . == "" then null else tonumber end;
       def dur(a; b): if (a | num) == null or (b | num) == null then null else (b | num) - (a | num) end;
       {at: ($now | num | todate), repo: $repo, number: $number, mode: $mode,
@@ -197,7 +214,10 @@ log_run() {
                  else 1 + (if $bd != "" then 1 else 0 end) + (if $cd != "" then 1 else 0 end) end),
        a_s: dur($t0; $a), b_s: dur($bs; $bd), c_s: dur($cs; $cd),
        gate_s: dur($t0; $g), wait_s: dur($g; $now), total_s: dur($t0; $now),
-       cf: (if $cf == "" then null else $cf end)}
+       cf: (if $cf == "" then null else $cf end),
+       gate: (if $gate == "" then null else $gate end),
+       auto_rule: (if $rule == "" then null else $rule end),
+       auto_policy: (if $policy == "" then null else $policy end)}
       ' >> "$log"
   } 2>/dev/null || echo "prr: could not write the run log $log" >&2
   return 0
@@ -334,6 +354,49 @@ if ((is_branch)); then
   exit 0
 fi
 
+# --handoff: an auto policy that posts without a gate (full, comment) used up
+# its re-review loops on this PR, so post one note saying a person takes it
+# from here, instead of another round. Only when setup's facts say so. The
+# note carries <!-- prr-handoff --> and NOT <!-- prr -->: with the prr marker,
+# this finding-less note would become the "prior review" the next re-review
+# checks against.
+if ((handoff)); then
+  if [[ -n "$payload" ]]; then
+    echo "error: --handoff takes no payload" >&2; exit 2
+  fi
+  if [[ "$(jq -r '.action // empty' "$auto_f" 2>/dev/null || true)" != "handoff" ]]; then
+    echo "error: --handoff, but setup's auto policy facts ($auto_f) do not say handoff; nothing posted" >&2
+    exit 2
+  fi
+  rounds="$(jq -r '(.loops.used // 0) + 1' "$auto_f")"
+  head_sha="$(jq -r '.head // empty' "$auto_f")"
+  body="I've been through this one ${rounds} times now, so I'm stopping the back and forth here and will pick it up by hand.
+
+<!-- prr-handoff -->"
+  if ! jq -n --arg c "$head_sha" --arg b "$body" '{commit_id: $c, event: "COMMENT", body: $b}' \
+      | gh api "repos/${repo}/pulls/${number}/reviews" --method POST --input - \
+          --jq '"posted handoff review id=\(.id) url=\(.html_url)"'; then
+    echo "error: could not post the handoff note; nothing was posted" >&2
+    clear_eyes
+    log_run not-posted
+    cleanup
+    write_fanout_result not-posted
+    exit 1
+  fi
+  if ((silent)); then
+    clear_eyes
+  else
+    python3 "$script_dir/slack_react.py" --repo "$repo" --number "$number" \
+      --unreact eyes --react speech_balloon \
+      --reply "Stopping the back and forth on this one after ${rounds} rounds, I'll take it from here by hand." || true
+  fi
+  gate_kind="auto" auto_rule="handoff"
+  log_run posted COMMENT
+  cleanup
+  write_fanout_result posted COMMENT 0
+  exit 0
+fi
+
 # No payload: cleanup-only mode (declined gate, self-review, re-review report).
 # Nothing gets posted, so clear the in-progress :eyes: and tear down.
 if [[ -z "$payload" ]]; then
@@ -435,6 +498,12 @@ trigger="${PRR_TRIGGER:-}"; [[ "$trigger" =~ ^[a-z0-9-]{1,32}$ ]] || trigger=""
 # to conflict-fix.py's evidence), so stats can count those apart.
 reapproved="$(jq -r '.reapproved // empty' "$payload")"; [[ "$reapproved" == "conflict-fix" ]] || reapproved=""
 cf="$(cf_fields "$payload")"
+# Posted without the gate under the auto policy (check-payload.py has already
+# held it to the policy): which rule allowed it, for prr-meta and the run log,
+# where a launcher reads "gate": "auto" as auto-approved.
+auto_rule="$(python3 "$script_dir/auto_policy.py" rule "$number" "$payload" 2>/dev/null || true)"
+[[ "$auto_rule" =~ ^(merge-only|small|rereview|full|comment)$ ]] || auto_rule=""
+if [[ -n "$auto_rule" ]]; then gate_kind="auto"; else gate_kind="user"; fi
 # The payload's optional `prior` (re-review: status of each earlier finding)
 # and `ac` (ticket acceptance criteria) become counts, never text: the line
 # is hidden only from rendering. ac is no-ticket, no-criteria or unread when
@@ -465,13 +534,13 @@ if [[ "$(git -C "$prr_root" rev-parse --show-toplevel 2>/dev/null)" == "$prr_roo
     version="${version}+"
   fi
 fi
-meta="<!-- prr-meta ${version:+v=$version }mode=${mode} source_b=${source_b}${b_model:+ b_model=$b_model} fanout=${fanout}${trigger:+ trigger=$trigger}${reapproved:+ reapproved=$reapproved}${cf:+ $cf} a_s=$(since "$t0" "$(stamp a-done)") b_s=$(since "$(stamp sourceb-started)" "$(stamp b-done)")${source_c_meta} gate_s=$(since "$t0" "$gate") wait_s=$(since "$gate" "$now") total_s=$(since "$t0" "$now")${checks:+ $checks} -->"
+meta="<!-- prr-meta ${version:+v=$version }mode=${mode} source_b=${source_b}${b_model:+ b_model=$b_model} fanout=${fanout}${trigger:+ trigger=$trigger}${reapproved:+ reapproved=$reapproved}${cf:+ $cf}${auto_rule:+ gate=auto auto_rule=$auto_rule}${auto_policy:+ auto_policy=$auto_policy} a_s=$(since "$t0" "$(stamp a-done)") b_s=$(since "$(stamp sourceb-started)" "$(stamp b-done)")${source_c_meta} gate_s=$(since "$t0" "$gate") wait_s=$(since "$gate" "$now") total_s=$(since "$t0" "$now")${checks:+ $checks} -->"
 
 # Thread replies (payload `replies`: [{in_reply_to, body}]) are posted after
 # the review, in the existing threads; they are never part of the review.
 replies="$(jq -c '[.replies // [] | .[] | select((.in_reply_to | type) == "number" and ((.body // "") != ""))]' "$payload")"
 
-jq --arg meta "$meta" 'del(.slack_summary, .source_b, .source_b_model, .source_c, .source_c_model, .source_c_counts, .prior, .ac, .author_replies, .replies, .reapproved, .conflict_fix)
+jq --arg meta "$meta" 'del(.slack_summary, .source_b, .source_b_model, .source_c, .source_c_model, .source_c_counts, .prior, .ac, .author_replies, .replies, .reapproved, .conflict_fix, .gate)
     | if ((.body // "") | contains("<!-- prr -->")) then .
       else .body = ((.body // "") + "\n\n<!-- prr -->") end
     | if ((.body // "") | contains("<!-- prr-meta ")) then .

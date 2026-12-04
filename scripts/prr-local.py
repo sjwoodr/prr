@@ -765,10 +765,11 @@ def main():
         args.think, args.think_budget = False, 0
 
     setup_cmd = [SETUP] + (["--silent"] if args.silent else []) + [args.pr]
-    # No conflict-fix check: it only decides whether a re-approval may skip
-    # prr's gate, which this flow never does, and left on it would make
-    # post-review.sh expect a call this flow does not make.
-    setup = run(setup_cmd, check=False, env={**os.environ, "PRR_REAPPROVE_CONFLICT_FIX": "0"})
+    # No auto policy: it only decides whether a review may skip prr's gate,
+    # which this flow never does, and left on, its conflict-fix check would
+    # make post-review.sh expect a call this flow does not make.
+    setup = run(setup_cmd, check=False, env={**os.environ, "PRR_AUTO_POLICY": "off",
+                                             "PRR_REAPPROVE_CONFLICT_FIX": "0"})
     print(setup.stdout, end="")
     if setup.returncode != 0:
         sys.exit(f"setup-review.sh failed ({setup.returncode})")

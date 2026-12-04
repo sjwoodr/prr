@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""auto_policy.py -- when a review may be posted without the approval gate.
+
+  auto_policy.py level [<argument>]
+  auto_policy.py setup <pr-number> --level L --source S --me LOGIN --head SHA
+  auto_policy.py rule <pr-number> <payload.json>
+
+PRR_AUTO_POLICY (or `/prr auto=<level>` for one run) picks a level:
+
+  off         the default: every review stops at the gate.
+  merge-only  an APPROVE skips the gate only when the push since your
+              approval merged the base branch or resolved conflicts with it
+              (R0, held to conflict-fix.py's evidence).
+  hybrid      merge-only, plus an APPROVE of a re-review, or of a small change
+              (at most PRR_AUTO_SMALL_MAX_LINES added plus deleted lines, under
+              100 files, no path matching PRR_AUTO_SENSITIVE_RE) once the
+              security pass completed. Anything else stops at the gate.
+  full        no gate: APPROVE when nothing blocks and the security pass
+              completed, otherwise the findings as COMMENT or REQUEST_CHANGES.
+  comment     no gate, never approves: the findings as COMMENT or
+              REQUEST_CHANGES.
+
+full and comment post every review without a person, so they stop after
+PRR_AUTO_MAX_LOOPS (default 2) re-review loops on one PR and post a handoff
+note instead. PRR_REAPPROVE_CONFLICT_FIX=1 is the older spelling of
+merge-only and counts only while PRR_AUTO_POLICY is unset.
+
+`level` prints "<level> <source>". `setup` (setup-review.sh runs it) writes the
+facts for this head to /tmp/pr-<N>-auto.json and prints the `auto policy:`
+block. `check()` is what check-payload.py refuses with: a payload with
+"gate": "auto" (or a conflict-fix "reapproved") must qualify under the level
+and those facts. `rule` prints the rule a checked payload went out under, for
+prr-meta and the run log: merge-only, small, rereview, full or comment, or
+nothing for a review that went through the gate.
+
+Author: Steve Woodruff (@sjwoodr)
+SPDX-License-Identifier: MIT
+"""
+import json
+import os
+import re
+import sys
+
+LEVELS = ("off", "merge-only", "hybrid", "full", "comment")
+GATELESS = ("full", "comment")      # post every review without a person
+CONFLICT_FIX = ("merge-only", "hybrid", "full")  # run conflict-fix.py (R0)
+DEFAULT_SENSITIVE = (r"auth|login|session|token|secret|credential|password|permission|polic(y|ies)"
+                     r"|iam|rbac|acl|crypto|payment|billing|ledger|money|tenant|migration"
+                     r"|\.github/workflows/|\.tf$|\.tfvars$|dockerfile|\.env")
+B_DONE_SMALL = ("returned", "skipped-prose")
+B_DONE_FULL = ("returned", "skipped-prose", "rereview")
+HANDOFF_MARKERS = ("<!-- prr-handoff -->", "<!-- prr-auto-handoff -->")
+
+
+def truthy(v):
+    return (v or "").strip().lower() in ("1", "on", "true", "yes")
+
+
+def resolve(arg=None, env=None):
+    """(level, source, warning) from a per-run argument, then the environment."""
+    env = os.environ if env is None else env
+    if arg:
+        raw, source = arg, "argument"
+    elif env.get("PRR_AUTO_POLICY", "").strip():
+        raw, source = env["PRR_AUTO_POLICY"], "PRR_AUTO_POLICY"
+    elif truthy(env.get("PRR_REAPPROVE_CONFLICT_FIX")):
+        raw, source = "merge-only", "PRR_REAPPROVE_CONFLICT_FIX"
+    else:
+        return "off", "default", ""
+    level = raw.strip().lower()
+    level = {"none": "off", "0": "off", "false": "off", "no": "off", "merge": "merge-only"}.get(level, level)
+    if level not in LEVELS:
+        return "off", source, f"auto policy '{raw}' from {source} is not one of {', '.join(LEVELS)}; using off"
+    return level, source, ""
+
+
+def json_stream(text):
+    """Every JSON value in text: `gh api --paginate` writes one array per page."""
+    dec, i, out = json.JSONDecoder(), 0, []
+    while True:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            return out
+        v, i = dec.raw_decode(text, i)
+        out.extend(v if isinstance(v, list) else [v])
+
+
+def load(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def small_facts(files, env):
+    try:
+        max_lines = int(env.get("PRR_AUTO_SMALL_MAX_LINES") or 150)
+    except ValueError:
+        max_lines = 150
+    lines = sum(int(f.get("additions") or 0) + int(f.get("deletions") or 0) for f in files)
+    out = {"ok": False, "lines": lines, "files": len(files), "max_lines": max_lines, "sensitive": []}
+    try:
+        sens = re.compile(env.get("PRR_AUTO_SENSITIVE_RE") or DEFAULT_SENSITIVE, re.I)
+    except re.error as e:
+        out["why"] = f"PRR_AUTO_SENSITIVE_RE is not a valid regex ({e}), so nothing counts as small"
+        return out
+    out["sensitive"] = [f.get("path", "") for f in files if sens.search(f.get("path", ""))][:5]
+    if not files:
+        out["why"] = "no changed files listed"
+    elif len(files) >= 100:
+        out["why"] = f"{len(files)}+ files"
+    elif lines > max_lines:
+        out["why"] = f"{lines} changed lines, over {max_lines}"
+    elif out["sensitive"]:
+        out["why"] = "sensitive paths: " + ", ".join(out["sensitive"][:3])
+    else:
+        out["ok"], out["why"] = True, f"{lines} changed lines in {len(files)} file(s), no sensitive paths"
+    return out
+
+
+def gateless_count(mine):
+    """Your reviews of this PR posted by a level with no gate at all."""
+    n = 0
+    for r in mine:
+        body = r.get("body") or ""
+        m = re.search(r"<!-- prr-meta ([^>]*?) -->", body)
+        meta = dict(kv.split("=", 1) for kv in m.group(1).split() if "=" in kv) if m else {}
+        if (meta.get("gate") == "auto" and meta.get("auto_policy") in GATELESS) or "<!-- prr-auto -->" in body:
+            n += 1
+    return n
+
+
+def setup_facts(number, level, source, me, head, tmp="/tmp", env=None):
+    env = os.environ if env is None else env
+    p = lambda name: os.path.join(tmp, f"pr-{number}-{name}")
+    view = load(p("view.json"), {})
+    try:
+        mode = open(p("mode")).read().strip()
+    except OSError:
+        mode = ""
+    try:
+        reviews = json_stream(open(p("reviews.json")).read())
+    except (OSError, ValueError):
+        reviews = []
+    # A thread reply is a COMMENTED review with an empty body, not a review.
+    mine = [r for r in reviews if (r.get("user") or {}).get("login") == me
+            and (r.get("state") != "COMMENTED" or (r.get("body") or "") != "")]
+    prior = (load(p("prior-review.json"), {}) or {}).get("review") or {}
+    prior_sha = prior.get("commit_id") or ""
+    try:
+        max_loops = int(env.get("PRR_AUTO_MAX_LOOPS") or 2)
+    except ValueError:
+        max_loops = 2
+    used = max(0, gateless_count(mine) - 1)
+    facts = {"pr": int(number), "level": level, "source": source, "mode": mode, "head": head,
+             "prior_sha": prior_sha, "action": "review", "reason": "",
+             "loops": {"used": used, "max": max_loops},
+             "handed_off": any(m in (r.get("body") or "") for r in mine for m in HANDOFF_MARKERS),
+             "small": small_facts(view.get("files") or [], env),
+             "rereview": {"ok": False, "why": "a first review"}}
+    if mode == "re-review":
+        facts["rereview"] = ({"ok": True, "why": f"pushed since your review at {prior_sha[:9]}"}
+                             if prior_sha and prior_sha != head else
+                             {"ok": False, "why": "nothing pushed since your last review"})
+    if level in GATELESS and mode == "re-review":
+        if facts["handed_off"]:
+            facts["action"], facts["reason"] = "stop", "already handed off to a person"
+        elif prior_sha == head:
+            facts["action"], facts["reason"] = "stop", "nothing pushed since your last review"
+        elif used >= max_loops:
+            facts["action"], facts["reason"] = "handoff", f"used {used} of {max_loops} re-review loops"
+    return facts
+
+
+def describe(facts, skill_dir):
+    level, mode = facts["level"], facts["mode"]
+    src = {"argument": "this run's auto= argument", "default": "default"}.get(facts["source"], facts["source"])
+    skips = {
+        "off": "nothing: every review goes through the gate",
+        "merge-only": "an APPROVE re-approving a push that only merged the base or resolved conflicts (R0)",
+        "hybrid": "an APPROVE that is a merge-only re-approval, a re-review, or a small change",
+        "full": "every review: APPROVE with no blockers once the security pass completed, else the findings",
+        "comment": "every review, never as an APPROVE: the findings as COMMENT or REQUEST_CHANGES",
+    }[level]
+    lines = ["auto policy:",
+             f"  level:           {level} ({src})",
+             f"  skips the gate:  {skips}"]
+    if level == "hybrid":
+        s = facts["small"]
+        if mode == "re-review":
+            r = facts["rereview"]
+            lines.append(f"  re-review:       {'yes' if r['ok'] else 'no'}, {r['why']}")
+        else:
+            lines.append(f"  small change:    {'yes' if s['ok'] else 'no'}, {s['why']}")
+    if level in GATELESS:
+        lines.append(f"  loops:           {facts['loops']['used']} of {facts['loops']['max']} re-review loops used")
+    act = facts["action"] + (f" ({facts['reason']})" if facts["reason"] else "")
+    lines.append(f"  action:          {act}")
+    lines.append(f"  read:            {os.path.join(skill_dir, 'auto.md')} now, before the review")
+    return "\n".join(lines)
+
+
+def check(payload, facts, mode):
+    """Problems with a payload that skips the gate; [] when it qualifies."""
+    gate = payload.get("gate")
+    reap = payload.get("reapproved") == "conflict-fix"
+    if gate not in (None, "auto", "user"):
+        return [f'gate is "{gate}"; it is "auto" for a review posted without the gate, else left out']
+    if gate == "user" and reap:
+        return ['a conflict-fix re-approval skips the gate: gate is "auto" or left out']
+    if gate != "auto" and not reap:
+        return []
+    level = (facts or {}).get("level", "off")
+    if level == "off":
+        return ["posted without the gate, but the auto policy is off: every review goes through the gate"]
+    out = []
+    if facts.get("action") != "review":
+        out.append(f"the auto policy says {facts.get('action')} ({facts.get('reason')}): post nothing "
+                   "(a handoff posts with post-review.sh --handoff)")
+    if mode == "self-review":
+        out.append("a self-review posts nothing")
+    if payload.get("commit_id") != facts.get("head"):
+        out.append("commit_id is not the head the auto policy facts were taken at: re-run setup-review.sh "
+                   "on the new head")
+    if payload.get("replies"):
+        out.append("a review posted without the gate carries no thread replies: say it in one line of "
+                   "the body and leave the thread to a person")
+    event = payload.get("event")
+    source_b = payload.get("source_b") or ("rereview" if mode == "re-review" else None)
+    if level == "comment":
+        if event == "APPROVE" or reap:
+            out.append("auto policy comment never approves: post the findings as COMMENT, or "
+                       "REQUEST_CHANGES for a blocker")
+        return out
+    if level == "full":
+        if event == "APPROVE" and not reap and source_b not in B_DONE_FULL:
+            out.append(f"auto policy full approves only once the security pass completed (source_b is "
+                       f"{source_b or 'missing'}): post it as COMMENT")
+        return out
+    # merge-only and hybrid: only an APPROVE skips the gate.
+    if event != "APPROVE":
+        out.append(f"at auto policy {level} only an APPROVE skips the gate; a {event or 'missing'} "
+                   "event goes through the gate")
+        return out
+    if reap:
+        return out  # check-payload.py holds it to conflict-fix.py's evidence
+    if level == "merge-only":
+        out.append("auto policy merge-only skips the gate only for a merge or conflict-fix "
+                   're-approval ("reapproved": "conflict-fix"); this review goes through the gate')
+    elif mode == "re-review":
+        if not facts["rereview"]["ok"]:
+            out.append(f"not a re-review that may skip the gate: {facts['rereview']['why']}")
+    elif mode == "full-review":
+        if not facts["small"]["ok"]:
+            out.append(f"not a small change ({facts['small']['why']}): this review goes through the gate")
+        if source_b not in B_DONE_SMALL:
+            out.append(f"a small change skips the gate only once the security pass completed (source_b "
+                       f"is {source_b or 'missing'}): go through the gate")
+    else:
+        out.append(f"mode {mode or 'unknown'} never skips the gate")
+    return out
+
+
+def rule(payload, facts, mode):
+    """The rule a payload that passed check() went out under; "" through the gate."""
+    if payload.get("gate") != "auto" and payload.get("reapproved") != "conflict-fix":
+        return ""
+    level = (facts or {}).get("level", "off")
+    if payload.get("reapproved") == "conflict-fix":
+        return "merge-only"
+    if level in GATELESS:
+        return level
+    return "rereview" if mode == "re-review" else "small"
+
+
+def main(argv):
+    here = os.path.dirname(os.path.abspath(__file__))
+    if argv[:1] == ["level"] and len(argv) <= 2:
+        level, source, warn = resolve(argv[1] if len(argv) == 2 else None)
+        if warn:
+            print(f"warning: {warn}", file=sys.stderr)
+        print(level, source)
+        return 0
+    if argv[:1] == ["setup"] and len(argv) >= 2:
+        number, opts = argv[1], dict(zip(argv[2::2], argv[3::2]))
+        facts = setup_facts(number, opts.get("--level", "off"), opts.get("--source", "default"),
+                            opts.get("--me", ""), opts.get("--head", ""))
+        with open(f"/tmp/pr-{number}-auto.json", "w") as f:
+            json.dump(facts, f, indent=1)
+        print(describe(facts, os.path.dirname(here)))
+        return 0
+    if argv[:1] == ["rule"] and len(argv) == 3:
+        number = argv[1]
+        facts = load(f"/tmp/pr-{number}-auto.json")
+        try:
+            mode = open(f"/tmp/pr-{number}-mode").read().strip()
+        except OSError:
+            mode = ""
+        print(rule(load(argv[2], {}), facts, mode))
+        return 0
+    print(__doc__.split("\n\n")[1], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

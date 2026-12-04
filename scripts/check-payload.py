@@ -27,12 +27,18 @@ Source B skip that the rules did not allow and "no ticket" for a linked one):
 - reapproved: "conflict-fix" (a re-approval posted without the gate) needs
   conflict-fix.py's evidence to have found the PR eligible, for this same
   head, and the review to be a bare APPROVE: no inline comments, no replies.
+- gate: "auto" (any review posted without the gate) must qualify under the
+  PRR_AUTO_POLICY level and the facts setup-review.sh recorded for this head
+  in /tmp/pr-<N>-auto.json (auto_policy.py has the rules).
 """
 import json
 import os
 import re
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import auto_policy  # noqa: E402  (a sibling script, found through the line above)
 
 SUGGESTION = re.compile(r"```suggestion\b.*?```", re.S)
 # The skill's plain-prose rule, as far as file names can show it. Runbooks and
@@ -181,7 +187,7 @@ def check_reapproval(payload, tmp, number, mode):
         ev = json.load(open(os.path.join(tmp, f"pr-{number}-conflict-fix.json")))
     except (FileNotFoundError, ValueError):
         return ["reapproved without conflict-fix evidence: setup runs conflict-fix.py "
-                "only with PRR_REAPPROVE_CONFLICT_FIX=1"]
+                "only at PRR_AUTO_POLICY merge-only, hybrid or full"]
     out = []
     if mode != "re-review":
         out.append("reapproved outside a re-review")
@@ -213,7 +219,8 @@ def check(number, payload_path, tmp="/tmp"):
             + check_source_b(payload, tmp, number, mode, paths)
             + check_source_c(payload, tmp, number, paths)
             + check_ac(payload, view)
-            + check_reapproval(payload, tmp, number, mode))
+            + check_reapproval(payload, tmp, number, mode)
+            + auto_policy.check(payload, auto_policy.load(os.path.join(tmp, f"pr-{number}-auto.json")), mode))
 
 
 def selftest():
@@ -284,6 +291,9 @@ def selftest():
         put("p.json", re_ok)
         assert any("without conflict-fix evidence" in p for p in check("7", os.path.join(tmp, "p.json"), tmp))
         put("pr-7-conflict-fix.json", {"eligible": True, "head": "abc", "reason": "2 clean"})
+        # Skipping the gate needs an auto policy that allows it (PRR_AUTO_POLICY).
+        assert any("auto policy is off" in p for p in check("7", os.path.join(tmp, "p.json"), tmp))
+        put("pr-7-auto.json", {"level": "merge-only", "head": "abc", "action": "review"})
         assert check("7", os.path.join(tmp, "p.json"), tmp) == []
         for change, needle in (({"event": "COMMENT"}, "posts APPROVE"), ({"commit_id": "def"}, "not the head"),
                                ({"comments": [c1]}, "no inline comments"), ({"reapproved": "x"}, "only kind")):

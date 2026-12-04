@@ -14,7 +14,8 @@ description: >-
   session is not blocked. `/prr C <PR>` (or `C=<model>`) adds the opt-in
   Source C, a consequences pass, from a model of your choice (a Claude model or one via
   Ollama). `/prr branch [<dir>]` reviews a local branch that has no PR yet,
-  report-only. Use when the user runs /prr, asks to review a pull request,
+  report-only. An opt-in auto policy (`PRR_AUTO_POLICY`, or `auto=<level>`)
+  lets a review that qualifies post without the gate. Use when the user runs /prr, asks to review a pull request,
   provides a PR URL or number to review, or asks to review a local branch or
   worktree before opening a PR.
 ---
@@ -51,8 +52,13 @@ The steps below explain each part; this is the order, and none is optional.
 Personal dual-source PR review. The PR to review is provided as the skill
 argument (a full GitHub URL or a bare number). Follow every step in order.
 The approval gate in step 5 is hard: post nothing to GitHub until the user
-explicitly says yes. The one exception is opt-in and narrow: re-approving a
-push that only resolved merge conflicts (R0, `PRR_REAPPROVE_CONFLICT_FIX=1`).
+explicitly says yes. The exceptions are opt-in, through an auto policy
+(`PRR_AUTO_POLICY`, or `auto=<level>` in the arguments for one run, passed to
+setup as `--auto=<level>`): from `merge-only` (re-approving a push that only
+merged the base branch or resolved conflicts, R0) up to `full` (no gate).
+When setup prints an `auto policy:` block, read `auto.md` in this skill's
+directory before the review; it says what may skip the gate, and the scripts
+refuse anything else. With no such block, everything goes through the gate.
 This is not the bundled `/review` skill.
 
 Two bundled scripts handle the deterministic mechanics (setup, posting,
@@ -403,7 +409,8 @@ person reviews at the gate, the same guarantee a `claude` pane gives.
 
   `C` / `C=<model>` passes through the same way and in any order with
   `silent` (`prr-fanout.sh silent C=sonnet <PR> <PR>`); each pane then runs
-  Source C on its own review.
+  Source C on its own review. `auto=<level>` passes through the same way; a
+  pane then posts what that level lets past its gate (see `auto.md`).
 
   The router resolves `PRR_FANOUT` (defaulting to `tmux` when unset) and opens one
   window with a pane per PR, each running `/prr` on a single PR with the approval
@@ -450,6 +457,8 @@ re-review mode it additionally writes `pr-<N>-prior-review.json` and
 Then:
 - If it exited 4 with "has merge conflicts", stop as **Merge conflicts**
   (near the top) says.
+- If it printed an `auto policy:` block, read `auto.md` now and follow its
+  `action:` line.
 - Read the `MODE:` line. If `MODE: re-review`, skip steps 2-6 and jump to
   the **Re-review** section. If `MODE: full-review`, continue below. If
   `MODE: self-review`, also continue below (it runs as a full review), but
@@ -988,6 +997,9 @@ leads, not evidence, until you have checked them too.
 
 ## 5. Approval gate — STOP HERE
 
+With an auto policy on (setup printed an `auto policy:` block), `auto.md`
+decides whether this gate asks; everything it does not let through stops here.
+
 **Precondition: Source B has returned, has failed, or was skipped as a
 plain-prose docs change per step 2,** and so has Source C when it was asked
 for. Do not open this gate on a Source-A-only set of findings while the agent
@@ -1364,19 +1376,19 @@ Extra artifacts from step 1, alongside the usual ones:
   branch) and a `base drift` line naming the mentioned paths, deletions
   first.
 
-## R0. Re-approving a conflict fix (opt-in)
+## R0. Re-approving a merge or conflict fix (opt-in)
 
 Only when setup printed a `conflict fix:` block with `candidate: yes`. That
-needs `PRR_REAPPROVE_CONFLICT_FIX=1`, and `conflict-fix.py` has already
-established the hard part: your last review was an approval that GitHub
-dismissed, no check that passed then fails now (running checks do not
-count), and the PR still touches the same files. With `candidate: no`, or no
-block at all, skip this section.
+needs an auto policy of `merge-only`, `hybrid` or `full` (see `auto.md`), and
+`conflict-fix.py` has already established the hard part: your last review is
+an approval (still standing, or dismissed by the push), no check that passed
+then fails now (running checks do not count), and the PR still touches the
+same files. With `candidate: no`, or no block at all, skip this section.
 
-It asks one question: **was the push since your approval only a fix of
-merge conflicts with the base branch?** If so, nothing you approved changed,
-and you re-approve **without the gate**. It is a classification, and yours
-to make, from the evidence:
+It asks one question: **was the push since your approval only a merge of the
+base branch (or a rebase onto it), with any conflicts resolved?** If so,
+nothing you approved changed, and you re-approve **without the gate**. It is
+a classification, and yours to make, from the evidence:
 
 - `/tmp/pr-<N>-conflict-fix.json`: one tag per PR file. `clean` means the
   new head is exactly your approved version replayed onto the new base;
@@ -1409,13 +1421,13 @@ head must still be the evidence's `head`), stamp `a-done` as R2 does, and
 build `/tmp/pr-<N>-review.json`:
 
 - `event` `APPROVE`, `commit_id` the evidence's `head`, no `comments`, no
-  `replies`, `"reapproved": "conflict-fix"`.
+  `replies`, `"reapproved": "conflict-fix"`, `"gate": "auto"`.
 - `body`: two or three plain sentences: you re-approve because the only
-  change since your approval (`approved` sha) is resolving merge conflicts
-  with the base branch; which files needed a resolution and how, in a few
-  words; the PR's own changes are as approved.
+  change since your approval (`approved` sha) is merging the base branch
+  (and resolving its conflicts); which files needed a resolution and how, in
+  a few words, if any did; the PR's own changes are as approved.
 - `slack_summary`: one short sentence, e.g. "Re-approved: the push only
-  resolved merge conflicts with main."
+  merged main and resolved the conflicts."
 - `ac` as step 6 describes; no `prior` or `author_replies` (no R2 ran).
 
 Run `post-review.sh` with it, which refuses the payload unless the evidence
@@ -1514,6 +1526,8 @@ When it is done, stamp it as step 2 describes:
 `~/.claude/skills/prr/scripts/source-b-clock.sh a-done <PR-number>`.
 
 ## R3. Re-review gate — STOP HERE
+
+With an auto policy on, `auto.md` decides whether this gate asks, as in step 5.
 
 Show the user:
 - A per-finding status list — Fixed / Partially fixed / Not addressed /
@@ -1628,9 +1642,9 @@ The user's menu pick from R3 maps to one of:
 
 - **Full review now** - do **not** run `post-review.sh`: it ends the run,
   and in a fan-out pane its result file closes the pane. Re-run setup with
-  `--full`, plus the same flags the first setup had (`--silent`, `--noeyes`;
-  the silent marker is cleared and only rewritten when the flag is passed
-  again):
+  `--full`, plus the same flags the first setup had (`--silent`, `--noeyes`,
+  `--auto=<level>`; the silent marker is cleared and only rewritten when the
+  flag is passed again):
 
   ```
   ~/.claude/skills/prr/scripts/setup-review.sh --full <PR-url-or-number>

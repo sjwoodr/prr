@@ -5,7 +5,7 @@
 # a re-review of a PR you already reviewed. --branch does the same for a local
 # branch with no PR: a branch review, report-only, with no GitHub calls.
 #
-# Usage:  setup-review.sh [--silent] [--noeyes] [--full] [--allow-conflicts] <PR-url-or-number> [owner/repo]
+# Usage:  setup-review.sh [--silent] [--noeyes] [--full] [--allow-conflicts] [--auto=<level>] <PR-url-or-number> [owner/repo]
 #         setup-review.sh --threads <PR-url-or-number> [owner/repo]
 #         setup-review.sh --branch [<dir>] [--base=<ref>]
 # A full PR URL works from any directory; a bare PR number must be run from
@@ -22,6 +22,12 @@
 # A PR with merge conflicts is refused (exit 4) before anything is created:
 # resolving them changes the code, so a review now would be spent again on the
 # re-review after the fix. --allow-conflicts (or `conflicts`) reviews it anyway.
+#
+# --auto=<level> (or `auto=<level>`) sets this run's auto policy, which says
+# when a review may be posted without the approval gate: off, merge-only,
+# hybrid, full or comment. Without it PRR_AUTO_POLICY decides, default off.
+# The level and the facts it rests on go to /tmp/pr-<N>-auto.json, which
+# check-payload.py holds the payload to (scripts/auto_policy.py, auto.md).
 #
 # --threads touches nothing but the comment artifact: it re-reads the PR's
 # inline comments and reviews, rewrites /tmp/pr-<N>-comments.json, and lists
@@ -45,10 +51,12 @@ force_full=0
 allow_conflicts=0
 branch_mode=0
 base_ref=""
+auto_arg=""
 _args=()
 for _a in "$@"; do
   case "$_a" in
     --silent|silent) silent=1 ;;
+    --auto=*|auto=*) auto_arg="${_a#*=}" ;;
     --noeyes|noeyes) noeyes=1 ;;
     --threads) threads=1 ;;
     # A full review even when you already reviewed this PR (a major rework).
@@ -414,7 +422,7 @@ silent_marker="/tmp/pr-${number}-silent"
 # this run's. Setup never runs while a pass is writing one (re-runs happen
 # before the passes start, or at the gate after they end).
 rm -f "$prior_json" "$since_diff" "$silent_marker" "/tmp/pr-${number}-drift.txt" \
-  "/tmp/pr-${number}-ticket.txt" \
+  "/tmp/pr-${number}-ticket.txt" "/tmp/pr-${number}-auto.json" \
   "/tmp/pr-${number}-conflict-fix.json" "/tmp/pr-${number}-conflict-fix.txt" \
   "/tmp/pr-${number}-source-b.md" "/tmp/pr-${number}-source-b.log" \
   "/tmp/pr-${number}-source-c.md" "/tmp/pr-${number}-source-c.log"
@@ -592,6 +600,14 @@ fi
 
 printf '%s\n' "$mode" > "/tmp/pr-${number}-mode"
 
+# The auto policy for this run: the auto= argument, else PRR_AUTO_POLICY
+# (else the older PRR_REAPPROVE_CONFLICT_FIX=1, meaning merge-only), else off.
+# Anything unreadable is off, which keeps the gate.
+auto_level="off" auto_source="default"
+read -r auto_level auto_source < <(python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/auto_policy.py" \
+  level ${auto_arg:+"$auto_arg"} || echo "off default") || true
+case "$auto_level" in merge-only|hybrid|full|comment) ;; *) auto_level="off" ;; esac
+
 # --- Summary -------------------------------------------------------------
 cat <<EOF
 prr setup complete
@@ -665,14 +681,23 @@ EOF
     python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/base-drift.py" \
       "$number" "$wt" "$prior_sha" "${base_oid:-}" || true
   fi
-  # PRR_REAPPROVE_CONFLICT_FIX=1: when the push since your dismissed approval
-  # may be only a merge-conflict fix, gather the evidence for re-approving it
-  # without the gate (SKILL.md, "Re-approving a conflict fix"). Best-effort:
+  # Auto policy merge-only, hybrid or full: when the push since your approval
+  # may only have merged the base or resolved conflicts with it, gather the
+  # evidence for re-approving it without the gate (SKILL.md, R0). Best-effort:
   # no evidence file means an ordinary re-review.
-  case "$(printf '%s' "${PRR_REAPPROVE_CONFLICT_FIX:-}" | tr '[:upper:]' '[:lower:]')" in
-    1|on|true|yes)
+  case "$auto_level" in
+    merge-only|hybrid|full)
       python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/conflict-fix.py" "$number" "$repo" "$wt" || true ;;
   esac
+fi
+
+# With an auto policy on, the facts it decides on (this head, the change size,
+# the re-review loops) and the `auto policy:` block saying what may skip the
+# gate. A self-review posts nothing, so no policy applies to it.
+if [[ "$auto_level" != "off" && "$mode" != "self-review" ]]; then
+  python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/auto_policy.py" setup "$number" \
+    --level "$auto_level" --source "$auto_source" --me "$me" --head "$head_sha" \
+    || echo "auto policy: could not record its facts, so every review goes through the gate"
 fi
 
 if [[ "$mode" == "self-review" ]]; then

@@ -67,6 +67,12 @@ run_pane_cmd "Source C composes with a custom CLI" \
 run_pane_cmd "silent + Source C, default CLI" \
   'PRR_FANOUT_PANE=1 claude "/prr silent C=opus '$N'"' \
   PRR_FANOUT_SILENT=1 PRR_FANOUT_SOURCE_C="C=opus"
+run_pane_cmd "auto policy rides to the pane" \
+  'PRR_FANOUT_PANE=1 claude "/prr silent auto=hybrid C=opus '$N'"' \
+  PRR_FANOUT_SILENT=1 PRR_FANOUT_SOURCE_C="C=opus" PRR_FANOUT_AUTO="auto=hybrid"
+run_pane_cmd "a malformed auto policy is dropped" \
+  'PRR_FANOUT_PANE=1 claude "/prr '$N'"' \
+  'PRR_FANOUT_AUTO=auto=full; rm -rf x'
 
 # A recursive PATH holding everything BUT tmux/wezterm/terminator lets a valid
 # config reach the backend and die as "not on PATH" (exit 3), while an invalid

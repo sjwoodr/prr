@@ -83,10 +83,15 @@ fi
 #                    skips the Source C a self-review runs by default.
 #   full             a full review even of a PR you already reviewed; rides to
 #                    the panes as PRR_FANOUT_FULL.
+#   auto=<level>     this batch's auto policy (off, merge-only, hybrid, full,
+#                    comment; see auto.md); rides to the panes as
+#                    PRR_FANOUT_AUTO, since a pane may not inherit this shell's
+#                    PRR_AUTO_POLICY.
 TEST=0
 SILENT=0
 SOURCE_C=""
 FULL=0
+AUTO=""
 while :; do
   case "${1:-}" in
     test-mode)       TEST=1;   shift ;;
@@ -94,6 +99,10 @@ while :; do
     C|third)         SOURCE_C="C"; shift ;;
     noC)             SOURCE_C="noC"; shift ;;
     full)            FULL=1; shift ;;
+    auto=*|--auto=*)
+      [[ "${1#*=}" =~ ^(off|merge-only|hybrid|full|comment)$ ]] \
+        || { echo "prr-fanout: bad auto policy in '$1' (off, merge-only, hybrid, full or comment)" >&2; exit 2; }
+      AUTO="auto=${1#*=}"; shift ;;
     C=*|third=*)
       [[ "${1#*=}" =~ ^[A-Za-z0-9._:/-]+$ ]] \
         || { echo "prr-fanout: bad Source C model in '$1'" >&2; exit 2; }
@@ -164,6 +173,7 @@ export PRR_FANOUT="$backend"
 export PRR_FANOUT_SILENT="$SILENT"
 export PRR_FANOUT_SOURCE_C="$SOURCE_C"
 export PRR_FANOUT_FULL="$FULL"
+export PRR_FANOUT_AUTO="$AUTO"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 target="$here/prr-fanout-$backend.sh"
 [[ -x "$target" ]] || { echo "prr-fanout: backend script not found: $target" >&2; exit 3; }
