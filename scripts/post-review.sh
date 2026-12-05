@@ -184,11 +184,18 @@ cf_fields() {
 # the only record a self-review or a declined gate leaves, since neither posts.
 # Best-effort, and never written for a PR that setup never touched.
 # PRR_RUN_LOG overrides the path; PRR_RUN_LOG=off turns it off.
+#
+# "Touched" means the mode file setup writes, not the start stamp. A run whose
+# start stamp went missing (deleted by hand, or by an agent clearing an earlier
+# run's leftovers) still posted a review, and a missing line hides it from
+# prrstat and from anything that waits on this log to learn the run finished.
+# Without a start the timings are null; the rest of the line is still true.
 log_run() {
   local log="${PRR_RUN_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/prr/runs.jsonl}"
   [[ "$log" == "off" ]] && return 0
+  [[ -f "/tmp/pr-${number}-mode" || -f "/tmp/pr-${number}-started" ]] || return 0
   local t; t="$(cat "/tmp/pr-${number}-started" 2>/dev/null || true)"
-  [[ "$t" =~ ^[0-9]+$ ]] || return 0
+  [[ "$t" =~ ^[0-9]+$ ]] || t=""
   {
     mkdir -p "$(dirname "$log")"
     local st n=$(date +%s)

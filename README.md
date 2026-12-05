@@ -1319,6 +1319,7 @@ prr/
     ├── setup-review.sh   # worktree + artifacts + full/self/re-review detection; --branch for a local branch
     ├── post-review.sh    # submit the review and clean up
     ├── source-b-clock.sh # bounds how long the gate waits for Source B (and C)
+    ├── clear-stamps.sh   # setup: drops run stamps an earlier review's cut-off cleanup left
     ├── source-b.sh       # Source B in an outside harness, for harnesses with no subagent tool
     ├── source-c.sh       # opt-in Source C in pi, opencode or codex (non-Claude models)
     ├── source-c-brief.md # Source C's brief, shared by the pi and subagent paths
@@ -1390,8 +1391,9 @@ prr-local/
   auto policy did (`"gate": "auto"`, with `auto_rule`), which sources started
   and finished, `sources` (1 to 3, or 0 for a re-review,
   which runs none), and seconds per pass. It is read from the clock stamps,
-  just before cleanup removes them. Set `PRR_RUN_LOG` to another path, or to
-  `off`. It is local to the machine: reviews run on another computer are in
+  just before cleanup removes them; a run whose start stamp is gone still
+  gets its line, with the timings null. Set `PRR_RUN_LOG` to another path, or
+  to `off`. It is local to the machine: reviews run on another computer are in
   that computer's log.
 
   A review started by a tool rather than a person can say so: set

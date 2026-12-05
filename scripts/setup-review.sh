@@ -539,6 +539,19 @@ else
   ' "$reviews")"
 fi
 
+# When your latest review was submitted, read before a forced full drops it:
+# run stamps older than that are an earlier review's leftovers (below). GitHub
+# gives UTC with a Z; Forgejo can give the server's offset (+01:00) instead,
+# which fromdateiso8601 does not take. Anything else leaves it empty.
+prior_at=""
+[[ -n "$prior" ]] && prior_at="$(jq -r '
+  .submitted_at // empty
+  | capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:?[0-9]{2})$")
+  | (.t + "Z" | fromdateiso8601)
+    - (if .z == "Z" then 0
+       else (.z[0:1] + "1" | tonumber) * ((.z[1:3] | tonumber) * 3600 + (.z[-2:] | tonumber) * 60) end)
+  ' <<<"$prior" 2>/dev/null || true)"
+
 forced_full=""
 if [[ -n "$prior" ]] && ((force_full)); then
   forced_full="$(jq -r '"\(.state) at \(.commit_id // "?" | .[0:9])"' <<<"$prior")"
@@ -600,6 +613,17 @@ fi
 
 printf '%s\n' "$mode" > "/tmp/pr-${number}-mode"
 
+# Stamps written before your latest review was submitted belong to that review:
+# its cleanup was cut off. Left alone, this run would take them as its own (the
+# start stamp is kept for a day, and nothing else clears the pass stamps), and
+# check-payload.py would refuse a re-review for a Source C the old run started.
+# A start stamp that goes is written afresh, as for a first run.
+stale_stamps=""
+if [[ "$prior_at" =~ ^[0-9]+$ ]]; then
+  stale_stamps="$("$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/clear-stamps.sh" "$number" "$prior_at" || true)"
+  [[ -f "/tmp/pr-${number}-started" ]] || date +%s > "/tmp/pr-${number}-started"
+fi
+
 # The auto policy for this run: the auto= argument, else PRR_AUTO_POLICY
 # (else the older PRR_REAPPROVE_CONFLICT_FIX=1, meaning merge-only), else off.
 # Anything unreadable is off, which keeps the gate.
@@ -622,6 +646,9 @@ prr setup complete
 EOF
 if [[ -n "$forced_full" ]]; then
   echo "  forced full:     yes, your earlier review ($forced_full) is ignored"
+fi
+if [[ -n "$stale_stamps" ]]; then
+  echo "  stale stamps:    removed $stale_stamps (left by your last review's run)"
 fi
 # Each source's model, printed so the spawn need not read the environment
 # (SKILL.md step 2). Re-review runs no sources.
