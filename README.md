@@ -943,6 +943,20 @@ reuse its token:
 
 That is it — the next `/prr` run signals progress on the matching PR post.
 
+**Keeping the tokens out of your profile (Linux).** An exported token reaches every
+process your shell starts, the agent's sandboxed commands included. Instead, store
+`SLACK_BOT_TOKEN` and `JIRA_API_TOKEN` in the login keyring, and `setup-review.sh`
+and `post-review.sh` read them from there when they are not set
+(`scripts/keyring-env.sh`):
+
+```bash
+printf '%s' 'xoxp-your-user-token' | secret-tool store --label=SLACK_BOT_TOKEN env SLACK_BOT_TOKEN
+printf '%s' 'your-api-token' | secret-tool store --label=JIRA_API_TOKEN env JIRA_API_TOKEN
+```
+
+Claude Code's Bash sandbox blocks the D-Bus socket the keyring answers on, so a
+sandboxed command cannot read them. The prr scripts run outside it.
+
 ## Optional: PR status line (Claude Code)
 
 Show the PR you are currently reviewing on the Claude Code status line, and fall

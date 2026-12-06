@@ -39,6 +39,7 @@
 # Author: Steve Woodruff (@sjwoodr)
 # SPDX-License-Identifier: MIT
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/keyring-env.sh"
 
 # Pull the stealth flag out of the arg list wherever it appears, so the
 # positional parsing below is unaffected by it. The bare `silent` spelling is

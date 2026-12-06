@@ -30,6 +30,7 @@
 # Author: Steve Woodruff (@sjwoodr)
 # SPDX-License-Identifier: MIT
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/keyring-env.sh"
 
 # Stealth flag, accepted anywhere in the arg list and stripped before the
 # positional parsing below. Usually redundant: setup-review.sh records the
