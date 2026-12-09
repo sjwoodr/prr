@@ -75,7 +75,10 @@ inline comments (non-blocking ones ride along), no `replies`, and
 
 When any fails, show the gate exactly as SKILL.md says, with one line before
 the verdict: `auto policy: gate (<which condition failed>)`, so the user sees
-why it stopped. Leave `gate` out of a payload posted through the gate.
+why it stopped. Leave `gate` out of a payload posted through the gate, and put
+the same few words in it as `"gate_reason"` (e.g. "a thread needs an answer",
+"the push is too big for a re-review"): the run log records why the gate was
+shown, and a launcher can show it.
 
 ## full and comment: no gate at all
 
@@ -120,7 +123,10 @@ A review posted without the gate carries `gate=auto auto_rule=<rule>` in its
 `prr-meta` marker, and the run log line (`~/.local/state/prr/runs.jsonl`)
 gets `"gate": "auto"` and `"auto_rule"`: `merge-only`, `small`, `rereview`,
 `full`, `comment`, or `handoff` for the loop-cap note. A review posted through
-the gate logs `"gate": "user"`. Both record `auto_policy`, the level in
+the gate logs `"gate": "user"`, and at `merge-only` or `hybrid` also
+`"gate_reason"`: the first condition the facts rule out (a COMMENT or
+REQUEST_CHANGES, not a small change, the security pass did not complete),
+else the payload's own `gate_reason`. Both record `auto_policy`, the level in
 force. A harness that runs prr unattended can show "auto-approved" from
 `"gate": "auto"` with `"event": "APPROVE"`.
 

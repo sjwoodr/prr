@@ -114,6 +114,7 @@ check "no start stamp: one line still written" 1 "$(wc -l < "$log" | tr -d ' ')"
 check "no start stamp: outcome and mode" "not-posted re-review acme/widgets $N" \
   "$(field '"\(.outcome) \(.mode) \(.repo) \(.number)"')"
 check "no start stamp: timings are null" "null null null" "$(field '"\(.total_s) \(.gate_s) \(.a_s)"')"
+check "not posted: no gate and no gate reason" "null null" "$(field '"\(.gate) \(.gate_reason)"')"
 [[ "$out" == *"cleanup verified"* ]] && ok "no start stamp: cleanup verified" || fail "cleanup: $out"
 
 clean

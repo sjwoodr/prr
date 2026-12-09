@@ -4,6 +4,7 @@
   auto_policy.py level [<argument>]
   auto_policy.py setup <pr-number> --level L --source S --me LOGIN --head SHA
   auto_policy.py rule <pr-number> <payload.json>
+  auto_policy.py gate-reason <pr-number> <payload.json>
 
 PRR_AUTO_POLICY (or `/prr auto=<level>` for one run) picks a level:
 
@@ -31,7 +32,9 @@ block. `check()` is what check-payload.py refuses with: a payload with
 "gate": "auto" (or a conflict-fix "reapproved") must qualify under the level
 and those facts. `rule` prints the rule a checked payload went out under, for
 prr-meta and the run log: merge-only, small, rereview, full or comment, or
-nothing for a review that went through the gate.
+nothing for a review that went through the gate. `gate-reason` prints, for a
+review posted through the gate at merge-only or hybrid, why it could not skip
+it, for the run log.
 
 Author: Steve Woodruff (@sjwoodr)
 SPDX-License-Identifier: MIT
@@ -275,6 +278,43 @@ def rule(payload, facts, mode):
     return "rereview" if mode == "re-review" else "small"
 
 
+def said(text, limit=120):
+    """A review's own words for the run log: one line, printable, short."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(text or "")).split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
+
+
+def gate_reason(payload, facts, mode):
+    """Why a review posted through the gate did not skip it, in a few words:
+    the first condition the level and this head's facts rule out, else the
+    one the review named itself in its payload's `gate_reason` (a push too
+    big to sign off on from a re-review, a thread that needs an answer).
+    "" for a review that skipped the gate, and where no review may skip it:
+    level off, full or comment (no gate at all), a self-review."""
+    level = (facts or {}).get("level", "off")
+    if rule(payload, facts, mode) or level == "off" or level in GATELESS or mode == "self-review":
+        return ""
+    own = said(payload.get("gate_reason"))
+    event = payload.get("event")
+    if event != "APPROVE":
+        return {"REQUEST_CHANGES": "changes requested", "COMMENT": "a comment, not an approval"}.get(
+            event, "not an approval")
+    if level == "merge-only":
+        return own or "not a merge or conflict-fix re-approval"
+    if mode == "re-review":
+        if not facts["rereview"]["ok"]:
+            return facts["rereview"]["why"]
+    elif mode == "full-review":
+        if not facts["small"]["ok"]:
+            return f"not a small change: {facts['small']['why']}"
+        source_b = payload.get("source_b")
+        if source_b not in B_DONE_SMALL:
+            return f"the security pass did not complete ({source_b or 'missing'})"
+    else:
+        return f"a {mode or 'unknown'} run never skips the gate"
+    return own or "not recorded"
+
+
 def main(argv):
     here = os.path.dirname(os.path.abspath(__file__))
     if argv[:1] == ["level"] and len(argv) <= 2:
@@ -304,6 +344,15 @@ def main(argv):
         except OSError:
             mode = ""
         print(rule(load(argv[2], {}), facts, mode))
+        return 0
+    if argv[:1] == ["gate-reason"] and len(argv) == 3:
+        number = argv[1]
+        facts = load(f"/tmp/pr-{number}-auto.json")
+        try:
+            mode = open(f"/tmp/pr-{number}-mode").read().strip()
+        except OSError:
+            mode = ""
+        print(gate_reason(load(argv[2], {}) or {}, facts, mode))
         return 0
     print(__doc__.split("\n\n")[1], file=sys.stderr)
     return 2

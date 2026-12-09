@@ -206,6 +206,30 @@ eq(ap.rule({**ok, "reapproved": "conflict-fix"}, base_facts("hybrid"), "re-revie
 eq(ap.rule({**ok, "event": "COMMENT"}, base_facts("comment"), "full-review"), "comment", "comment")
 eq(ap.rule(ok, base_facts("full"), "re-review"), "full", "full")
 
+# --- why a review went through the gate --------------------------------------
+gr = lambda payload, facts, mode: ap.gate_reason({**ok, "gate": None, **payload}, facts, mode)
+eq(ap.gate_reason(ok, base_facts("hybrid"), "re-review"), "", "skipped the gate: no reason")
+eq(gr({}, base_facts("off"), "re-review"), "", "off: every review is gated, nothing to say")
+eq(gr({}, base_facts("full"), "full-review"), "", "full has no gate")
+eq(gr({}, base_facts("hybrid"), "self-review"), "", "a self-review posts nothing")
+eq(gr({"event": "REQUEST_CHANGES"}, base_facts("hybrid"), "re-review"), "changes requested", "blocked")
+eq(gr({"event": "COMMENT"}, base_facts("hybrid"), "full-review"), "a comment, not an approval", "commented")
+eq(gr({}, base_facts("hybrid", small={"ok": False, "why": "212 changed lines, over 150"}), "full-review"),
+   "not a small change: 212 changed lines, over 150", "too big")
+eq(gr({"source_b": "timeout"}, base_facts("hybrid"), "full-review"),
+   "the security pass did not complete (timeout)", "Source B timed out")
+eq(gr({}, base_facts("hybrid", rereview={"ok": False, "why": "nothing pushed since your last review"}),
+      "re-review"), "nothing pushed since your last review", "nothing pushed")
+eq(gr({"gate_reason": "a thread\nneeds an answer "}, base_facts("hybrid"), "re-review"),
+   "a thread needs an answer", "the review's own reason, on one line")
+eq(gr({"gate_reason": "x" * 300}, base_facts("hybrid"), "re-review")[-1], "\u2026", "a long reason is cut")
+eq(gr({"gate_reason": "ignored", "event": "COMMENT"}, base_facts("hybrid"), "re-review"),
+   "a comment, not an approval", "the facts win over the review's words")
+eq(gr({}, base_facts("hybrid"), "re-review"), "not recorded", "qualified but gated, no reason given")
+eq(gr({}, base_facts("merge-only"), "re-review"), "not a merge or conflict-fix re-approval", "merge-only")
+eq(gr({"gate_reason": "conflict fix: not (a new test)"}, base_facts("merge-only"), "re-review"),
+   "conflict fix: not (a new test)", "merge-only: R0's own reason")
+
 # --- through check-payload.py, as post-review.sh runs it ---------------------
 with tempfile.TemporaryDirectory() as tmp:
     def put(name, data):

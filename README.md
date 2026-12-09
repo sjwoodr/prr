@@ -691,7 +691,10 @@ is refused by `check-payload.py`, and nothing is posted.
   `gate=auto auto_rule=<rule>` in its `prr-meta` marker, and the run log line
   gets `"gate": "auto"` and `"auto_rule"` (`merge-only`, `small`, `rereview`,
   `full`, `comment`, or `handoff`). A review that went through the gate logs
-  `"gate": "user"`. Both record `auto_policy`, the level in force.
+  `"gate": "user"`, and at `merge-only` or `hybrid` a `"gate_reason"` saying
+  why it could not skip it (e.g. "not a small change: 212 changed lines, over
+  150", or the review's own "a thread needs an answer"). Both record
+  `auto_policy`, the level in force.
 
 `PRR_REAPPROVE_CONFLICT_FIX=1`, the older setting, still means `merge-only`
 while `PRR_AUTO_POLICY` is unset.
@@ -1402,7 +1405,8 @@ prr-local/
   JSON line to `~/.local/state/prr/runs.jsonl` (under `$XDG_STATE_HOME` when
   set): the PR, the mode, the outcome (`posted`, `not-posted`, `blocked`),
   for a posted review whether the gate passed it (`"gate": "user"`) or the
-  auto policy did (`"gate": "auto"`, with `auto_rule`), which sources started
+  auto policy did (`"gate": "auto"`, with `auto_rule`; through the gate at
+  `merge-only` or `hybrid`, `gate_reason` says why), which sources started
   and finished, `sources` (1 to 3, or 0 for a re-review,
   which runs none), and seconds per pass. It is read from the clock stamps,
   just before cleanup removes them; a run whose start stamp is gone still

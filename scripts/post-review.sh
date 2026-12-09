@@ -144,7 +144,7 @@ write_fanout_result() {
 auto_f="/tmp/pr-${number}-auto.json"
 auto_policy="$(jq -r '.level // empty' "$auto_f" 2>/dev/null || true)"
 [[ "$auto_policy" =~ ^(merge-only|hybrid|full|comment)$ ]] || auto_policy=""
-gate_kind="" auto_rule=""
+gate_kind="" auto_rule="" gate_reason=""
 
 stamp() { local v; v="$(cat "/tmp/pr-${number}-$1" 2>/dev/null || true)"; [[ "$v" =~ ^[0-9]+$ ]] && echo "$v"; return 0; }
 since() { [[ -n "$1" && -n "$2" ]] && echo $(($2 - $1)) || echo -; }
@@ -210,7 +210,8 @@ log_run() {
       --arg a "$(st a-done)" --arg g "$(gate_stamp)" --arg cf "$(cf_fields "${payload:-}")" \
       --arg bs "$(st sourceb-started)" --arg bd "$(st b-done)" \
       --arg cs "$(st sourcec-started)" --arg cd "$(st c-done)" \
-      --arg gate "$gate_kind" --arg rule "$auto_rule" --arg policy "$auto_policy" '
+      --arg gate "$gate_kind" --arg rule "$auto_rule" --arg policy "$auto_policy" \
+      --arg reason "$gate_reason" '
       def num: if . == "" then null else tonumber end;
       def dur(a; b): if (a | num) == null or (b | num) == null then null else (b | num) - (a | num) end;
       {at: ($now | num | todate), repo: $repo, number: $number, mode: $mode,
@@ -225,6 +226,7 @@ log_run() {
        cf: (if $cf == "" then null else $cf end),
        gate: (if $gate == "" then null else $gate end),
        auto_rule: (if $rule == "" then null else $rule end),
+       gate_reason: (if $reason == "" then null else $reason end),
        auto_policy: (if $policy == "" then null else $policy end)}
       ' >> "$log"
   } 2>/dev/null || echo "prr: could not write the run log $log" >&2
@@ -512,6 +514,12 @@ cf="$(cf_fields "$payload")"
 auto_rule="$(python3 "$script_dir/auto_policy.py" rule "$number" "$payload" 2>/dev/null || true)"
 [[ "$auto_rule" =~ ^(merge-only|small|rereview|full|comment)$ ]] || auto_rule=""
 if [[ -n "$auto_rule" ]]; then gate_kind="auto"; else gate_kind="user"; fi
+# Through the gate at merge-only or hybrid: why it could not skip it, from the
+# facts or the review's own `gate_reason`, for the run log only (free text
+# stays out of prr-meta, a hidden comment anyone can read).
+if [[ "$gate_kind" == "user" ]]; then
+  gate_reason="$(python3 "$script_dir/auto_policy.py" gate-reason "$number" "$payload" 2>/dev/null || true)"
+fi
 # The payload's optional `prior` (re-review: status of each earlier finding)
 # and `ac` (ticket acceptance criteria) become counts, never text: the line
 # is hidden only from rendering. ac is no-ticket, no-criteria or unread when
