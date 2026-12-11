@@ -583,6 +583,11 @@ answer about a head that has moved is wrong however carefully it was reasoned:
 ~/.claude/skills/prr/scripts/forge-gh <N> pr view <N> --repo <owner/repo> --json headRefOid --jq '.headRefOid'
 ```
 
+Always this command, never `git ls-remote` or `git fetch` against the PR's
+remote: git reaches the forge over SSH, and the sandbox hides your SSH key, so
+it fails with `Host key verification failed`. If `forge-gh` itself fails, say
+so; do not skip the check on the grounds that `post-review.sh` checks too.
+
 If it differs from the sha you reviewed, **do not post**. Instead:
 
 1. Re-run `setup-review.sh <N>` to fetch and move the worktree to the new head.
@@ -1196,8 +1201,10 @@ Go to step 6 to clean up, and give the user the path.
 
 ## 6. Post and clean up (only after approval)
 
-**First re-check the head** per the moved-head rule in step 1. If it moved,
-review the new commits and return to the gate before building anything.
+**First re-check the head** per the moved-head rule in step 1, with its
+`forge-gh <N> pr view <N> --repo <owner/repo> --json headRefOid --jq
+'.headRefOid'` command (not git against the remote). If it moved, review the
+new commits and return to the gate before building anything.
 
 Build the review payload as a JSON file at `/tmp/pr-<N>-review.json`,
 written with the Write tool (or a Bash call of its own), never in the same
@@ -1659,9 +1666,11 @@ The user's menu pick from R3 maps to one of:
 
 - **Report only** — post nothing. Run the post script with no payload
   argument to clean up.
-- **Post a follow-up review** — re-check the head first (step 1's moved-head
-  rule applies here too; a re-review is just as capable of approving commits
-  it never read). Then build `/tmp/pr-<N>-review.json` as in
+- **Post a follow-up review** — re-check the head first with step 1's
+  `forge-gh <N> pr view <N> --repo <owner/repo> --json headRefOid --jq
+  '.headRefOid'` (not git against the remote; the moved-head rule applies
+  here too, since a re-review is just as capable of approving commits it
+  never read). Then build `/tmp/pr-<N>-review.json` as in
   step 6, with `commit_id` set to the **current** head sha. The `body`
   summarizes the per-finding status; include inline `comments` only on
   findings that are still open or newly regressed, on acceptance criteria
