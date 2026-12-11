@@ -100,16 +100,19 @@ jq --arg h "$HOME" '
     "Bash(\($h)/.claude/skills/prr/scripts/source-b-clock.sh:*)",
     "Bash(\($h)/.claude/skills/prr/scripts/prr-fanout.sh:*)",
     "Bash(\($h)/.claude/skills/prr/scripts/source-c.sh:*)",
+    "Bash(\($h)/.claude/skills/prr/scripts/forge-gh:*)",
     "Bash(~/.claude/skills/prr/scripts/setup-review.sh:*)",
     "Bash(~/.claude/skills/prr/scripts/post-review.sh:*)",
     "Bash(~/.claude/skills/prr/scripts/source-b-clock.sh:*)",
     "Bash(~/.claude/skills/prr/scripts/prr-fanout.sh:*)",
     "Bash(~/.claude/skills/prr/scripts/source-c.sh:*)",
+    "Bash(~/.claude/skills/prr/scripts/forge-gh:*)",
     "Bash(\"$SKILL_DIR\"/scripts/setup-review.sh:*)",
     "Bash(\"$SKILL_DIR\"/scripts/post-review.sh:*)",
     "Bash(\"$SKILL_DIR\"/scripts/source-b-clock.sh:*)",
     "Bash(\"$SKILL_DIR\"/scripts/prr-fanout.sh:*)",
     "Bash(\"$SKILL_DIR\"/scripts/source-c.sh:*)",
+    "Bash(\"$SKILL_DIR\"/scripts/forge-gh:*)",
     "Edit(/tmp/pr-*-review.json)"
   ]) as $new
   | .permissions.allow = ((.permissions.allow // []) + ($new - (.permissions.allow // [])))
@@ -161,6 +164,11 @@ steps cannot work inside it, so add their scripts to
 - `prr-fanout.sh` opens terminal panes or windows.
 - `source-b.sh` and `source-c.sh` run an outside model through pi, opencode
   or codex, which need their own network access and state.
+- `forge-gh` runs the `gh` commands the agent issues itself (CI checks, the
+  head re-check, a linked issue) with your `gh` or `tea` login, which the
+  sandbox hides. It runs reads only and refuses anything else
+  (`scripts/gh_readonly.py`), so excluding it does not let the agent post,
+  approve, merge or print a token: only `post-review.sh` posts.
 
 `source-b-clock.sh` writes its timing stamps to `/tmp/pr-<N>-*`. That works
 inside the sandbox on Linux, but on macOS only `/tmp/claude` is writable, so
@@ -172,7 +180,7 @@ F=~/.claude/settings.json
 [ -f "$F" ] || echo '{}' > "$F"
 TMP=$(mktemp)
 jq --arg h "$HOME" '
-  ([ "setup-review.sh", "post-review.sh", "prr-fanout.sh", "source-b.sh", "source-b-clock.sh", "source-c.sh" ]
+  ([ "setup-review.sh", "post-review.sh", "prr-fanout.sh", "source-b.sh", "source-b-clock.sh", "source-c.sh", "forge-gh" ]
    | map("\($h)/.claude/skills/prr/scripts/\(.) *", "~/.claude/skills/prr/scripts/\(.) *")) as $new
   | .sandbox.excludedCommands = ((.sandbox.excludedCommands // []) + ($new - (.sandbox.excludedCommands // [])))
 ' "$F" > "$TMP" && mv "$TMP" "$F"
@@ -194,25 +202,53 @@ Notes:
   decides whether it runs without a prompt.
 - The excluded scripts make their own calls to GitHub, Slack and Jira from
   outside the sandbox, so those hosts do not need to be on your network
-  allowlist for them. The rest of the review runs sandboxed, including the
-  `gh` calls the agent makes itself (CI checks, the head re-check), so allow
-  `github.com` and `api.github.com`.
+  allowlist for them. The same goes for `forge-gh`, which makes the agent's
+  own `gh` calls.
 - On macOS, `gh` and other Go programs currently fail TLS verification inside
   the sandbox (`x509: OSStatus -26276`), a known Claude Code issue. The
-  agent's own `gh` calls then get retried outside the sandbox, approved by
-  your allow-list, a prompt, or the auto-mode classifier.
+  agent's `gh` calls go through the excluded `forge-gh`, so they are not
+  affected.
 - **Forgejo / Gitea** ([below](#forgejo--gitea-opt-in-prr_forgejo_hosts)):
   set `PRR_FORGEJO_HOSTS` in the settings' `env`, not only in your shell
   profile. A session started without it gets `PRR_FORGEJO_HOSTS=...` written
   in front of the script, and an excluded command matches only when the
   script comes first, so the run stays sandboxed and cannot reach the forge.
-  Also add the forge's host to `sandbox.network.allowedDomains`: the
-  agent's own `scripts/forge-gh` calls run sandboxed, as its `gh` calls do.
+  The forge's host does not need to be in `sandbox.network.allowedDomains`:
+  every call to it comes from an excluded script.
 
   ```bash
-  jq '.env.PRR_FORGEJO_HOSTS = "git.example.com"
-      | .sandbox.network.allowedDomains += ["git.example.com"]' ~/.claude/settings.json
+  jq '.env.PRR_FORGEJO_HOSTS = "git.example.com"' ~/.claude/settings.json
   ```
+
+### No unsandboxed commands during a review
+
+A review reads text the PR's author wrote: the body, the diff, the comments.
+None of it should be able to talk the model into running a command outside the
+sandbox, so a review never sets `dangerouslyDisableSandbox`. SKILL.md says so,
+and a hook enforces it: SKILL.md's frontmatter registers
+`scripts/sandbox-guard.py` for Bash calls, from when `/prr` starts.
+
+- It denies any unsandboxed call until `post-review.sh` prints
+  `cleanup verified`. After that an interactive session can step outside the
+  sandbox again, with the usual permission prompt. A new `setup-review.sh`
+  run starts the guard again.
+- In a fan-out pane (`PRR_FANOUT_PANE` set, also by any other launcher that
+  runs reviews unattended) the guard stays on for the rest of the session.
+- The "review over" marker is kept in the skill's `.guard/` folder, which the
+  sandbox cannot write, so a sandboxed command cannot fake it.
+- With the sandbox off, there is nothing to guard: every command already runs
+  with your full access.
+- Skill hooks do not run for subagents. Source B on the `codebase-analyst`
+  agent has no shell, but Source C, and Source B's `general-purpose`
+  fallback, do. To cover them as well, set `sandbox.allowUnsandboxedCommands`
+  to `false` in the settings of the session that runs the review (for
+  example a `--settings` file the review's pane starts with). Claude Code
+  then ignores `dangerouslyDisableSandbox` in every agent; excluded commands
+  still run outside the sandbox.
+
+The guard depends on prr's own sandbox-escaping steps being in
+`sandbox.excludedCommands`, `forge-gh` included (above): without that, a
+sandboxed step that needs a login fails, and the review says so and stops.
 
 ## Using it
 
@@ -1347,7 +1383,9 @@ prr/
     ├── conflict-fix.py   # opt-in: evidence for re-approving a merge or conflict fix
     ├── forge.py          # opt-in: Forgejo/Gitea backend, answers prr's gh calls (PRR_FORGEJO_HOSTS)
     ├── forge-env.sh      # opt-in: routes gh to forge.py for listed hosts, sourced by the scripts
-    ├── forge-gh          # opt-in: forge.py for one PR, for the gh commands SKILL.md runs by hand
+    ├── forge-gh          # the read-only gh commands SKILL.md runs by hand: gh, or forge.py for a Forgejo PR
+    ├── gh_readonly.py    # forge-gh's check: refuses any gh command line that is not a read
+    ├── sandbox-guard.py  # Claude Code hook (SKILL.md frontmatter): no unsandboxed commands in a review
     ├── base-drift.py     # re-review: paths a base merge changed that the PR mentions
     ├── jira-ticket.py    # linked Jira ticket over REST, 30 s limit (JIRA_BASE_URL/EMAIL/API_TOKEN)
     ├── prr-statusline.sh # optional: Claude Code status line (opt-in via settings.json)

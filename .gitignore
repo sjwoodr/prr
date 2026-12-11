@@ -7,3 +7,6 @@ Thumbs.db
 
 # Python bytecode, written when a script runs.
 __pycache__/
+
+# sandbox-guard.py's per-session "review over" markers.
+.guard/
