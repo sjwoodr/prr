@@ -90,7 +90,11 @@ one **by its absolute path as a single bare statement** — no `cd`, no
 statically analyzed, so a permission allow-list never matches it and you get
 an approval prompt every run; a single bare
 `<base-dir>/scripts/<script>.sh …` matches the allow-list and runs
-unprompted. The scripts self-locate their own siblings, so no environment
+unprompted. It also decides whether the script leaves the sandbox: a
+`sandbox.excludedCommands` entry covers a call only when every part of it
+matches, and a call with a heredoc, a redirect or a `cd` stays sandboxed
+whatever the entries say, where the scripts that need a login or write
+`.git/worktrees` fail. The scripts self-locate their own siblings, so no environment
 setup is needed. On a harness with no allow-list (shell allowed by default)
 the bare form costs nothing and keeps the call auditable, so use it anyway.
 
@@ -1195,8 +1199,9 @@ Go to step 6 to clean up, and give the user the path.
 **First re-check the head** per the moved-head rule in step 1. If it moved,
 review the new commits and return to the gate before building anything.
 
-Build the review payload as a JSON file at `/tmp/pr-<N>-review.json`
-containing:
+Build the review payload as a JSON file at `/tmp/pr-<N>-review.json`,
+written with the Write tool (or a Bash call of its own), never in the same
+call as `post-review.sh` (see below). It contains:
 - `commit_id` — the head sha you actually reviewed, which must still be the
   live head (the post script refuses otherwise)
 - `event` — `APPROVE` / `REQUEST_CHANGES` / `COMMENT`
@@ -1264,6 +1269,13 @@ removes the worktree and temp artifacts:
 ```
 ~/.claude/skills/prr/scripts/post-review.sh <PR-url-or-number> /tmp/pr-<N>-review.json
 ```
+
+Run it as a Bash call of its own: the script and its arguments, nothing
+before or after. A call that also writes the payload (`cat > … <<'EOF'`), or
+joins anything to it with `;`, `&&` or a newline, stays inside the sandbox
+whatever `sandbox.excludedCommands` says, so the script cannot read the
+forge's login and stops with `no token for <host>`. If that happens, run the
+same command again alone; the payload is still in `/tmp`.
 
 It first runs `scripts/check-payload.py`, which refuses (exit 2, nothing
 posted, worktree kept) a payload with non-ASCII outside a suggestion block, a
