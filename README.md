@@ -726,7 +726,11 @@ is refused by `check-payload.py`, and nothing is posted.
 - **Recorded.** A review posted without the gate carries
   `gate=auto auto_rule=<rule>` in its `prr-meta` marker, and the run log line
   gets `"gate": "auto"` and `"auto_rule"` (`merge-only`, `small`, `rereview`,
-  `full`, `comment`, or `handoff`). A review that went through the gate logs
+  `full`, `comment`, or `handoff`), plus `basis`: `user` when it re-approves
+  an approval you gave at the gate after a push dismissed it (often just a
+  merge of main), `auto` or `none` when the policy decided. So `gate=auto`
+  alone overstates what the policy approved; prrstat counts the two apart
+  ("re-sign"). A review that went through the gate logs
   `"gate": "user"`, and at `merge-only` or `hybrid` a `"gate_reason"` saying
   why it could not skip it (e.g. "not a small change: 212 changed lines, over
   150", or the review's own "a thread needs an answer"). Both record

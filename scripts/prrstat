@@ -8,7 +8,12 @@ count. Each one is classified from the hidden markers prr appends:
   <!-- prr-meta k=v ... -->         mode, source_b, source_c, fanout, a_s, b_s, c_s,
                                     gate_s, wait_s, total_s; gate=auto and
                                     auto_rule on a review posted without the
-                                    gate under PRR_AUTO_POLICY (tool "auto:<rule>")
+                                    gate under PRR_AUTO_POLICY (tool "auto:<rule>"),
+                                    with basis: user when it re-approves an
+                                    approval you gave at the gate after a push
+                                    (shown "re-sign", not counted as the
+                                    policy's decision); worked out from your
+                                    earlier reviews when the marker predates it
   <!-- prr-handoff -->              the auto policy's loop-cap handoff note
 
 and from the older ones of the retired unattended wrapper, still on old
@@ -70,6 +75,7 @@ from datetime import datetime, timedelta, timezone
 # prr's Forgejo / Gitea backend, beside this file (also when run through a link).
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import forge  # noqa: E402
+import auto_policy  # noqa: E402
 
 QUERY = """
 query($q: String!, $login: String!, $after: String) {
@@ -158,6 +164,7 @@ def forge_reviews(f, repo, number, keep):
         if not r or not keep(raw):
             continue
         nodes.append({"id": r["id"], "state": r["state"], "body": r["body"], "url": r["html_url"],
+                      "dismissedState": r.get("dismissed_state"),
                       "submittedAt": None if r["state"] == "PENDING" else r["submitted_at"],
                       "author": {"__typename": "User", "login": r["user"]["login"]},
                       "comments": {"totalCount": raw.get("comments_count") or 0, "nodes": []}})
@@ -240,6 +247,38 @@ def classify(body):
     else:
         tool = "no-tool"
     return tool, meta
+
+
+def basis_for(tool, meta, earlier):
+    """For a review posted without the gate, what it rests on (see
+    auto_policy.basis): the marker's `basis`, else worked out from the same
+    reviewer's earlier reviews of the PR, so reviews from before the field
+    count the same way. None for any other review."""
+    if not tool.startswith("auto"):
+        return None
+    if meta.get("basis") in auto_policy.BASES:
+        return meta["basis"]
+    return auto_policy.basis([{"state": n["state"], "body": n.get("body"),
+                               "dismissed_state": n.get("dismissedState")} for n in earlier])
+
+
+def resigned(row):
+    """An approval posted without the gate that re-signs one the reviewer gave
+    at the gate, after a push (often a merge of main) dismissed it: the
+    decision was the person's, so it is not counted as the policy's."""
+    return (row["tool"].startswith("auto") and row["basis"] == "user"
+            and row["event"] in ("APPROVED", "DISMISSED"))
+
+
+def auto_text(rows):
+    """'N without the gate: K re-approved your approval after a push, J decided
+    by the policy', or '' when no review skipped the gate."""
+    autos = [r for r in rows if r["tool"].startswith("auto")]
+    if not autos:
+        return ""
+    k = sum(resigned(r) for r in autos)
+    return (f"{len(autos)} without the gate: {k} re-approved an approval given at the gate after a push, "
+            f"{len(autos) - k} decided by the policy")
 
 
 def secs(v):
@@ -345,6 +384,7 @@ def rows_for(prs, since, login):
                 "round": rnd,
                 "rounds": len(reviews),
                 "tool": tool,
+                "basis": basis_for(tool, meta, reviews[:rnd - 1]),
                 "mode": {"full-review": "full", "re-review": "re", "self-review": "self"}.get(mode, mode),
                 "source_b": meta.get("source_b", "-"),
                 # Absent on a metered review = Source C was not asked for.
@@ -392,7 +432,7 @@ def print_table(rows, colour):
             r["at"].astimezone().strftime("%m-%d %H:%M"),
             f"{r['repo'].split('/')[-1]}#{r['number']}",
             r["author"],
-            r["tool"],
+            r["tool"] + (" re-sign" if resigned(r) else ""),
             f"{r['round']}/{r['rounds']}",
             r["mode"],
             (event, COLOURS.get(r["event"])),
@@ -462,6 +502,8 @@ def print_summary(rows, days, self_runs=()):
     # what its verdict was, so it is left out of the results line.
     print(f"  results       {tally(EVENT_SHORT[r['event']] for r in rows if r['event'] in EVENT_SHORT and r['event'] != 'DISMISSED')}")
     print(f"  tool          {tally(r['tool'] for r in rows)}")
+    if auto_text(rows):
+        print(f"  auto          {auto_text(rows)}")
     print(f"  authors       {tally(r['author'] for r in rows)}")
     # Rounds per PR count every review you have posted on it, including any
     # before the window, so a PR first reviewed last week still shows its loops.
@@ -626,6 +668,13 @@ def summary_data(rows, days, since, login, self_runs=()):
         "dismissed_not_rereviewed": sum(r["event"] == "DISMISSED" and r["round"] == r["rounds"] for r in rows),
         "inline_comments": sum(r["inline"] for r in rows),
         "tools": tally_dict(r["tool"] for r in rows),
+        # Reviews posted without the gate, split by what they rest on: a
+        # re-approval of an approval you gave at the gate (after a push
+        # dismissed it) is your decision, not the policy's.
+        "auto": {"reviews": sum(r["tool"].startswith("auto") for r in rows),
+                 "reapproved_after_push": sum(r["tool"].startswith("auto") and resigned(r) for r in rows),
+                 "decided_by_policy": sum(r["tool"].startswith("auto") and not resigned(r) for r in rows),
+                 "basis": tally_dict(r["basis"] for r in rows if r["basis"])},
         "authors": tally_dict(r["author"] for r in rows),
         "activity": dict(sorted(per_day.items())),
         "rounds": {
@@ -830,9 +879,12 @@ def print_dashboard(rows, days, since, verbose=False):
             "approve": (GREEN, mix(GREEN, CYAN, 0.6)),
             "changes": (RED, mix(RED, FUCHSIA, 0.5)),
             "comment-only": (AMBER, mix(AMBER, RED, 0.4))}),
-        # Reviews posted without the gate fold into one "auto" row unless --verbose.
+        # Reviews posted without the gate fold into one "auto" row unless
+        # --verbose, and re-approvals of your own approval after a push into
+        # their own, so the auto row counts only what the policy decided.
         [section("TOOL", col)] + chart(tally_dict(
-            r["tool"] if verbose else r["tool"].split(":")[0] for r in rows), col), col)
+            (r["tool"] if verbose else r["tool"].split(":")[0]) + (" re-sign" if resigned(r) else "")
+            for r in rows), col), col)
     rereviewed = sum(n > 1 for n in rounds.values())
     round_counts = {f"{k} round{'s' if k > 1 else ''}": v for k, v in sorted(tally_dict(rounds.values()).items())}
     side_by_side(
@@ -1043,17 +1095,20 @@ def usage_rows(prs, since):
     rows = []
     for pr in prs:
         pr_author = (pr["author"] or {}).get("login")
-        for r in pr["reviews"]["nodes"]:
+        done = sorted((r for r in pr["reviews"]["nodes"] if counts_as_review(r)), key=lambda r: r["submittedAt"])
+        for i, r in enumerate(done):
             who = r["author"] or {}
-            if who.get("__typename") != "User" or who.get("login") == pr_author or not counts_as_review(r):
-                continue  # bots (Copilot included), self-comments, thread replies, handoffs
+            if who.get("__typename") != "User" or who.get("login") == pr_author:
+                continue  # bots (Copilot included), self-comments; counts_as_review: thread replies, handoffs
             at = datetime.fromisoformat(r["submittedAt"].replace("Z", "+00:00"))
             if at < since:
                 continue
             tool, meta = classify(r["body"] or "")
+            earlier = [e for e in done[:i] if (e["author"] or {}).get("login") == who["login"]]
             rows.append({
                 "login": who["login"], "number": pr["number"], "at": at, "event": r["state"],
                 "inline": r["comments"]["totalCount"], "tool": tool,
+                "basis": basis_for(tool, meta, earlier),
                 "mode": {"full-review": "full", "re-review": "re"}.get(meta.get("mode"), meta.get("mode")),
                 "source_b": meta.get("source_b"), "fanout": meta.get("fanout") == "1",
                 "total_s": secs(meta.get("total_s")), "version": meta.get("v"),
@@ -1099,7 +1154,7 @@ def usage_people(rows, head, cache):
     people = {}
     for r in rows:
         p = people.setdefault(r["login"], {"login": r["login"], "reviews": 0, "prr": 0, "auto": 0,
-                                           "prs": set(), "approved": 0, "inline": 0, "full": 0, "re": 0,
+                                           "auto_reapproved": 0, "prs": set(), "approved": 0, "inline": 0, "full": 0, "re": 0,
                                            "fanout": 0, "both": 0, "jeb": 0, "totals": [], "versions": {},
                                            "last": None})
         p["reviews"] += 1
@@ -1107,6 +1162,7 @@ def usage_people(rows, head, cache):
             continue
         p["prr"] += 1
         p["auto"] += r["tool"].startswith("auto")
+        p["auto_reapproved"] += r["tool"].startswith("auto") and resigned(r)
         p["prs"].add(r["number"])
         p["approved"] += r["event"] == "APPROVED"
         p["inline"] += r["inline"]
@@ -1184,6 +1240,14 @@ USAGE_NOTES = ("A self-review posts nothing, so it never shows here. Reviews fro
                "the version field (v=) was added.")
 
 
+def reapproved_text(users):
+    """How the reviews posted without the gate split: re-approvals of an
+    approval the reviewer gave at the gate, after a push, against the ones
+    the policy decided."""
+    k = sum(p["auto_reapproved"] for p in users)
+    return f"{k} re-approved an approval given at the gate after a push, {sum(p['auto'] for p in users) - k} decided by the policy"
+
+
 def usage_summary(rows, people, head, repo, days, hide_auto):
     users = [p for p in people if p["prr"]]
     prr_reviews = sum(p["prr"] for p in users)
@@ -1196,7 +1260,8 @@ def usage_summary(rows, people, head, repo, days, hide_auto):
         print("  " + line)
     autos = sum(p["auto"] for p in users)
     if autos and not hide_auto:
-        print(f"\n  {autos} of those prr reviews were posted without the gate (auto policy).")
+        print(f"\n  {autos} of those prr reviews were posted without the gate (auto policy): "
+              f"{reapproved_text(users)}.")
     print("\n  " + USAGE_NOTES)
 
 
@@ -1256,7 +1321,7 @@ def usage_dashboard(rows, people, head, cache, repo, days, hide_auto):
             print(l)
 
     autos = sum(p["auto"] for p in users)
-    notes = [f"{autos} without the gate (auto policy)"] if autos and not hide_auto else []
+    notes = [f"{autos} without the gate (auto policy): {reapproved_text(users)}"] if autos and not hide_auto else []
     print(" " + fg(FAINT, "· ") + fg(DIM, " · ".join(notes + ["self-reviews post nothing, so they never show"])))
     print(" " + fg(FAINT, "· ") + fg(DIM, "version: ok latest · -N behind · + edited · fork = not prr's"))
 
@@ -1289,7 +1354,7 @@ def usage_main(a):
     people = usage_people(rows, head, cache)
     if a.hide_auto:
         for p in people:
-            p["auto"] = 0
+            p["auto"] = p["auto_reapproved"] = 0
     if a.json:
         print(json.dumps({"repo": repo, "days": a.days, "since": since.isoformat(), "latest_prr": head,
                           "upstream": PRR_UPSTREAM, "reviews": len(rows),

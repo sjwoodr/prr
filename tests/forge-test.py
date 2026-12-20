@@ -105,6 +105,9 @@ expect("REQUEST_CHANGES -> CHANGES_REQUESTED", "CHANGES_REQUESTED", fg.review_to
 expect("COMMENT -> COMMENTED", "COMMENTED", fg.review_to_gh(fr(1, "COMMENT", "a", "t"))["state"])
 expect("a review request is not a review", None, fg.review_to_gh(fr(1, "REQUEST_REVIEW", "a", "t")))
 expect("dismissed -> DISMISSED", "DISMISSED", fg.review_to_gh(fr(1, "APPROVED", "a", "t", dismissed=True))["state"])
+expect("a dismissed review keeps its verdict", "CHANGES_REQUESTED",
+       fg.review_to_gh(fr(1, "REQUEST_CHANGES", "a", "t", dismissed=True))["dismissed_state"])
+expect("only a dismissed one carries it", False, "dismissed_state" in fg.review_to_gh(fr(1, "APPROVED", "a", "t")))
 
 rv = lambda *rs: [fg.review_to_gh(r) for r in rs]
 expect("decision: one approval of one required", "APPROVED",

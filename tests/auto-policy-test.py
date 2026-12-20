@@ -147,6 +147,24 @@ eq(facts("full", "re-review", ho)["action"], "stop", "a handed-off PR stops")
 eq(facts("hybrid", "re-review", three)["action"], "review", "hybrid has no loop cap: it keeps the gate")
 eq(facts("full", "re-review", [review("COMMENTED", "")] * 9)["loops"]["used"], 0, "thread replies are not reviews")
 
+# --- what a review without the gate rests on ----------------------------------
+# A push (a merge of main) dismisses your approval; the re-review that approves
+# again without the gate re-signs your decision, so it is recorded as basis=user.
+hybrid_auto = "x\n\n<!-- prr -->\n<!-- prr-meta mode=re-review gate=auto auto_rule=rereview auto_policy=hybrid -->"
+dismissed = lambda body, was="APPROVED": {**review("DISMISSED", body), "dismissed_state": was}
+eq(ap.basis([]), "none", "no earlier review: the policy decided")
+eq(ap.basis([review("APPROVED", gated)]), "user", "your approval at the gate")
+eq(ap.basis([dismissed(gated)]), "user", "your approval, dismissed by a push")
+eq(ap.basis([review("DISMISSED", gated)]), "user", "GitHub drops a dismissed verdict: taken as an approval")
+eq(ap.basis([dismissed(gated, "CHANGES_REQUESTED")]), "none", "a dismissed request for changes is no approval")
+eq(ap.basis([review("CHANGES_REQUESTED", gated)]), "none", "changes asked at the gate, then approved: the policy")
+eq(ap.basis([review("APPROVED", "LGTM")]), "user", "an approval without prr is a person's")
+eq(ap.basis([dismissed(hybrid_auto)]), "auto", "only an approval the policy gave")
+eq(ap.basis([review("APPROVED", "x\n<!-- prr-auto -->")]), "auto", "the old unattended marker")
+eq(ap.basis([dismissed(gated), dismissed(hybrid_auto)]), "user", "a chain back to your approval")
+eq(facts("hybrid", "re-review", [dismissed(gated)])["basis"], "user", "setup records the basis")
+eq(facts("hybrid", "full-review", [])["basis"], "none", "a first look rests on nothing")
+
 # --- what may skip the gate --------------------------------------------------
 base_facts = lambda level, **kw: {"level": level, "head": "bbb", "action": "review",
                                   "small": {"ok": True, "why": "10 changed lines"},

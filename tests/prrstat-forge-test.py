@@ -120,6 +120,38 @@ expect("usage: people's reviews in the window; no ghost, no thread reply",
        sorted((r["login"], r["number"], f"{r['at']:%H:%M}") for r in rows))
 expect("usage: a PR updated before the window is not read", [], [p for p in f.paths if "/pulls/6/" in p])
 
+# --- what a review without the gate rests on -------------------------------------------
+# A merge of main dismisses your approval and the re-review approves again without
+# the gate: your decision re-signed, not one the policy made.
+GATED = "<!-- prr -->\n<!-- prr-meta mode=full-review source_b=returned -->"
+AUTO = "<!-- prr -->\n<!-- prr-meta mode=re-review gate=auto auto_rule=rereview auto_policy=hybrid{} -->"
+
+
+def node(state, at, body, was=None):
+    return {"state": state, "submittedAt": at, "body": body, "url": "u", "dismissedState": was,
+            "author": {"__typename": "User", "login": "me"}, "comments": {"totalCount": 0, "nodes": []}}
+
+
+def pr(n, *nodes):
+    return {"author": {"login": "ann"}, "repository": {"nameWithOwner": "acme/widgets"}, "number": n,
+            "title": "t", "state": "OPEN", "reviews": {"nodes": list(nodes)}}
+
+
+prs = [pr(10, node("DISMISSED", "2026-01-06T10:00:00Z", GATED, "APPROVED"),
+          node("APPROVED", "2026-01-07T10:00:00Z", AUTO.format(""))),            # before basis=: inferred
+       pr(11, node("CHANGES_REQUESTED", "2026-01-06T10:00:00Z", GATED),
+          node("APPROVED", "2026-01-07T10:00:00Z", AUTO.format(""))),
+       pr(12, node("APPROVED", "2026-01-07T10:00:00Z", AUTO.format(" basis=user")))]  # the marker wins
+rows = ps.rows_for(prs, since, "me")
+expect("basis: inferred for older reviews, read from the marker otherwise",
+       [(10, None), (10, "user"), (11, None), (11, "none"), (12, "user")],
+       sorted(((r["number"], r["basis"]) for r in rows), key=lambda x: (x[0], x[1] or "")))
+expect("re-approvals of your approval are told apart",
+       "3 without the gate: 2 re-approved an approval given at the gate after a push, 1 decided by the policy",
+       ps.auto_text(rows))
+people = ps.usage_people(ps.usage_rows(prs, since), None, {})
+expect("usage: the same split per reviewer", (3, 2), (people[0]["auto"], people[0]["auto_reapproved"]))
+
 # --- host selection and tea logins ----------------------------------------------------
 hosts = ["git.example.com"]
 expect("--repo HOST/OWNER/REPO picks the host", ("git.example.com", "acme/widgets"),

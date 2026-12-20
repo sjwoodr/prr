@@ -119,10 +119,25 @@ A self-review posts nothing at any level: setup prints no policy block for it.
 
 ## What gets recorded
 
-A review posted without the gate carries `gate=auto auto_rule=<rule>` in its
-`prr-meta` marker, and the run log line (`~/.local/state/prr/runs.jsonl`)
-gets `"gate": "auto"` and `"auto_rule"`: `merge-only`, `small`, `rereview`,
-`full`, `comment`, or `handoff` for the loop-cap note. A review posted through
+A review posted without the gate carries `gate=auto auto_rule=<rule>
+basis=<basis>` in its `prr-meta` marker, and the run log line
+(`~/.local/state/prr/runs.jsonl`) gets `"gate": "auto"`, `"auto_rule"`
+(`merge-only`, `small`, `rereview`, `full`, `comment`, or `handoff` for the
+loop-cap note) and `"basis"`, what the review rests on, from setup's facts:
+
+- `user`: an earlier approval of yours on the PR was decided by a person (at
+  the gate, or without prr). A push dismissed it, often only a merge of the
+  base branch, and this review re-signs that decision.
+- `auto`: every earlier approval of yours was itself posted without the gate.
+- `none`: no earlier approval (a first look, or a re-review after you asked
+  for changes). The policy decided alone.
+
+**Reading the record:** `gate=auto` alone does not mean the policy decided.
+Under merge-only or hybrid, most auto approvals are re-approvals with
+`basis=user`: you approved at the gate, someone merged main, and the
+re-review signed your approval again. Count "approved by the policy" from
+`basis` `none` or `auto`. prrstat does this, and for reviews from before
+`basis` existed it works the basis out from your earlier reviews of the PR. A review posted through
 the gate logs `"gate": "user"`, and at `merge-only` or `hybrid` also
 `"gate_reason"`: the first condition the facts rule out (a COMMENT or
 REQUEST_CHANGES, not a small change, the security pass did not complete),

@@ -34,7 +34,9 @@ and those facts. `rule` prints the rule a checked payload went out under, for
 prr-meta and the run log: merge-only, small, rereview, full or comment, or
 nothing for a review that went through the gate. `gate-reason` prints, for a
 review posted through the gate at merge-only or hybrid, why it could not skip
-it, for the run log.
+it, for the run log. The facts also hold `basis` (see basis()), which
+post-review.sh records beside the rule: whether a review without the gate
+re-signs an approval you gave at the gate, or the policy decided.
 
 Author: Steve Woodruff (@sjwoodr)
 SPDX-License-Identifier: MIT
@@ -123,16 +125,57 @@ def small_facts(files, env):
     return out
 
 
+def meta_of(body):
+    """A review's prr-meta marker as a dict ({} without one)."""
+    m = re.search(r"<!-- prr-meta ([^>]*?) -->", body or "")
+    return dict(kv.split("=", 1) for kv in m.group(1).split() if "=" in kv) if m else {}
+
+
 def gateless_count(mine):
     """Your reviews of this PR posted by a level with no gate at all."""
     n = 0
     for r in mine:
         body = r.get("body") or ""
-        m = re.search(r"<!-- prr-meta ([^>]*?) -->", body)
-        meta = dict(kv.split("=", 1) for kv in m.group(1).split() if "=" in kv) if m else {}
+        meta = meta_of(body)
         if (meta.get("gate") == "auto" and meta.get("auto_policy") in GATELESS) or "<!-- prr-auto -->" in body:
             n += 1
     return n
+
+
+def unattended(body):
+    """Posted without the gate: by an auto policy, or the retired unattended wrapper."""
+    return meta_of(body).get("gate") == "auto" or "<!-- prr-auto -->" in (body or "")
+
+
+def approval(r):
+    """An approval, or one dismissed since (a push dismisses a stale approval).
+    The forge keeps a dismissed review's verdict (dismissed_state); GitHub
+    drops it, and there a dismissal is taken to be an approval's."""
+    if r.get("state") == "DISMISSED":
+        return (r.get("dismissed_state") or "APPROVED") == "APPROVED"
+    return r.get("state") == "APPROVED"
+
+
+BASES = ("user", "auto", "none")
+
+
+def basis(earlier):
+    """What a review posted without the gate rests on, from your earlier
+    reviews of the PR ({state, body, dismissed_state}), recorded as prr-meta's
+    `basis`:
+
+      user  an earlier approval of yours was decided by a person: at prr's
+            gate, or without prr. The policy re-signed it after a push.
+      auto  every earlier approval was itself posted without the gate.
+      none  no earlier approval (a first look, or a re-review after changes
+            were asked for): the policy decided alone.
+
+    A count of auto-approvals that ignores this reads every merge of main
+    into a PR you approved as an approval the policy made."""
+    approvals = [r for r in earlier if approval(r)]
+    if any(not unattended(r.get("body")) for r in approvals):
+        return "user"
+    return "auto" if approvals else "none"
 
 
 def setup_facts(number, level, source, me, head, tmp="/tmp", env=None):
@@ -161,6 +204,7 @@ def setup_facts(number, level, source, me, head, tmp="/tmp", env=None):
              "prior_sha": prior_sha, "action": "review", "reason": "",
              "loops": {"used": used, "max": max_loops},
              "handed_off": any(m in (r.get("body") or "") for r in mine for m in HANDOFF_MARKERS),
+             "basis": basis(mine),
              "small": small_facts(view.get("files") or [], env),
              "rereview": {"ok": False, "why": "a first review"}}
     if mode == "re-review":

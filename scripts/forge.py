@@ -179,11 +179,15 @@ def review_to_gh(r):
     state = r.get("state")
     if state == "REQUEST_REVIEW":
         return None
+    out = {"id": r["id"], "user": gh_user(r.get("user")), "body": r.get("body") or "",
+           "state": REVIEW_STATE.get(state, state), "commit_id": r.get("commit_id"),
+           "submitted_at": r.get("submitted_at"), "html_url": r.get("html_url")}
     if r.get("dismissed"):
-        state = "DISMISSED"
-    return {"id": r["id"], "user": gh_user(r.get("user")), "body": r.get("body") or "",
-            "state": REVIEW_STATE.get(state, state), "commit_id": r.get("commit_id"),
-            "submitted_at": r.get("submitted_at"), "html_url": r.get("html_url")}
+        # GitHub keeps no verdict for a dismissed review; the forge does, and
+        # auto_policy.basis() reads it to tell a dismissed approval from a
+        # dismissed request for changes.
+        out["state"], out["dismissed_state"] = "DISMISSED", out["state"]
+    return out
 
 
 def comment_to_gh(c):
