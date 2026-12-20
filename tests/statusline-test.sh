@@ -39,8 +39,9 @@ chmod +x "$tmp/bin/gh"
 
 render() {
   printf '{"session_id":"statusline-test","workspace":{"current_dir":"%s"},"model":{"display_name":"Opus 5"}}' "$1" \
-    | PATH="$tmp/bin:$PATH" NO_COLOR=1 PRR_STATUSLINE_TIMINGS=0 "$sl"
+    | PATH="$tmp/bin:$PATH" NO_COLOR=1 PRR_STATUSLINE_TIMINGS=0 CLAUDE_CONFIG_DIR="$tmp/cfg" "$sl"
 }
+mkdir -p "$tmp/cfg/sessions"
 expect() {
   if [[ "$2" == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: want '$3', got '$2'"; fails=$((fails + 1)); fi
 }
@@ -65,5 +66,18 @@ expect "other worktree name keeps its own path" \
 wait_lookup
 expect "branch with no open PR shows none" "$(render "$tmp/repo/.worktrees/scratch" | sed -n 2p)" ""
 expect "main checkout looks nothing up" "$(render "$tmp/repo" | sed -n 2p)" ""
+
+# Remote Control: the session registry's bridgeSessionId for this session.
+printf '{"pid":1,"sessionId":"other","bridgeSessionId":"session_x"}' > "$tmp/cfg/sessions/1.json"
+printf '{"pid":2,"sessionId":"statusline-test","updatedAt":5}' > "$tmp/cfg/sessions/2.json"
+expect "no Remote Control, no tag" "$(render "$tmp/repo" | head -1)" "$main_dir (main) [Opus 5]"
+printf '{"pid":3,"sessionId":"statusline-test","updatedAt":9,"bridgeSessionId":"session_y"}' \
+  > "$tmp/cfg/sessions/3.json"
+expect "joined to Remote Control: [RC] before the model" "$(render "$tmp/repo" | head -1)" \
+  "$main_dir (main) [RC] [Opus 5]"
+expect "PRR_STATUSLINE_RC=0 turns it off" "$(PRR_STATUSLINE_RC=0 render "$tmp/repo" | head -1)" \
+  "$main_dir (main) [Opus 5]"
+printf 'not json' > "$tmp/cfg/sessions/4.json"
+expect "a file it cannot read shows no tag" "$(render "$tmp/repo" | head -1)" "$main_dir (main) [Opus 5]"
 
 [[ "$fails" -eq 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

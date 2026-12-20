@@ -1035,6 +1035,15 @@ project name), the branch and the model stay visible; if the branch and model
 alone fill the cap, only they are shown. The review line is trimmed with a
 trailing `...`.
 
+While the session is joined to Remote Control, the idle line shows `[RC]`
+before the model: `~/src/app (main) [RC] [Opus 5.5] 177k/1M`. Claude Code sends
+no such field to a status line, so this reads its session registry
+(`$CLAUDE_CONFIG_DIR/sessions/<pid>.json`, default `~/.claude`), where a
+session joined to Remote Control carries a `bridgeSessionId`. That file is
+Claude Code's own and undocumented: if it is missing or changes shape, the tag
+is left off rather than guessed. It needs `jq`; set `PRR_STATUSLINE_RC=0` to
+turn it off.
+
 Under either form, a second line shows the open PR for the branch, if any, and
 how the last turn went:
 
@@ -1072,6 +1081,7 @@ line's title keeps your terminal's normal colour):
 |---|---|---|
 | working directory | `PRR_STATUSLINE_DIR_COLOR` | `73` (teal) |
 | branch | `PRR_STATUSLINE_BRANCH_COLOR` | `114` (green) |
+| `RC` (Remote Control) | `PRR_STATUSLINE_RC_COLOR` | `81` (sky blue) |
 | model | `PRR_STATUSLINE_MODEL_COLOR` | `176` (orchid) |
 | context size | `PRR_STATUSLINE_CONTEXT_COLOR` | `179` (gold) |
 | timings line | `PRR_STATUSLINE_TIMINGS_COLOR` | `75` (light blue) |

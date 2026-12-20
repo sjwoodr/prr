@@ -316,8 +316,29 @@ model_label="${model_label%%$'\n'*}"
 # Drop a trailing parenthetical: "Opus 5.5 (1M context)" -> "Opus 5.5".
 model_label="${model_label%% (*}"
 
+# "[RC]" while this session is joined to Remote Control. Claude Code sends no
+# such field on stdin, but its session registry does say it: each running
+# session has $CLAUDE_CONFIG_DIR/sessions/<pid>.json (default ~/.claude), and a
+# session joined to Remote Control carries a bridgeSessionId there (the id in its
+# claude.ai/code link). That file is Claude Code's own and undocumented, so any
+# surprise (no jq, no file, a changed shape) shows nothing rather than a wrong
+# tag. Of two files for one session (a resume), the latest updated wins.
+# PRR_STATUSLINE_RC=0 turns it off.
+rc_on() {
+  case "${PRR_STATUSLINE_RC:-1}" in 0|false|no|off) return 1 ;; esac
+  [ -n "${sid:-}" ] && command -v jq >/dev/null 2>&1 || return 1
+  local dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+  ls "$dir"/*.json >/dev/null 2>&1 || return 1
+  [ -n "$(cat "$dir"/*.json 2>/dev/null | jq -rs --arg s "$sid" '
+    map(select(type == "object" and .sessionId == $s)) | max_by(.updatedAt // 0)
+    | .bridgeSessionId // empty | strings' 2>/dev/null)" ]
+}
+rc=""
+rc_on && rc="RC"
+
 suffix=""
 [ -n "${branch:-}" ] && suffix=" ($branch)"
+[ -n "$rc" ] && suffix="$suffix [$rc]"
 [ -n "${model_label:-}" ] && suffix="$suffix [$model_label]"
 
 line="$(emit_left "$dir" "$suffix")"
@@ -356,6 +377,10 @@ out=""
 if [ -n "${branch:-}" ]; then
   [ -n "$out" ] && out="$out "
   out="$out($(paint "${PRR_STATUSLINE_BRANCH_COLOR:-114}" "$branch"))"
+fi
+if [ -n "$rc" ]; then
+  [ -n "$out" ] && out="$out "
+  out="$out[$(paint "${PRR_STATUSLINE_RC_COLOR:-81}" "$rc")]"
 fi
 if [ -n "${model_label:-}" ]; then
   [ -n "$out" ] && out="$out "
