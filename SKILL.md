@@ -68,7 +68,8 @@ explicitly says yes. The exceptions are opt-in, through an auto policy
 setup as `--auto=<level>`): from `merge-only` (re-approving a push that only
 merged the base branch or resolved conflicts, R0) up to `full` (no gate).
 When setup prints an `auto policy:` block, read `auto.md` in this skill's
-directory before the review; it says what may skip the gate, and the scripts
+directory (with your Read tool, not `cat`: see "Source C" for why) before the
+review; it says what may skip the gate, and the scripts
 refuse anything else. With no such block, everything goes through the gate
 except R0's re-approval, which needs setup's `conflict fix:` block (printed
 at `merge-only` and above) to say `candidate: yes`.
@@ -863,8 +864,13 @@ not a precondition for it.
 Only when the arguments asked for it (see "Source C" near the top). prr does
 not care which model it is; only how it is launched depends on it. Its brief
 is `~/.claude/skills/prr/scripts/source-c-brief.md` with `{{N}}` replaced by
-the PR number. Its job is what A and B leave out: what the change does to the
-system after it merges. It works through eight lenses (claims in the PR body,
+the PR number. Read that file (and `source-c-probes.md` below) with your Read
+tool and put the PR number in place of `{{N}}` yourself as you write the
+prompt. Don't read or fill in prr's own text files with `sed`, `cat` or any
+other shell command (running its scripts is fine): they sit under a `.claude`
+folder, which Claude Code protects, so such a command stops the review with a
+permission prompt. Its job is what A and B leave out: what the change does to
+the system after it merges. It works through eight lenses (claims in the PR body,
 commits and docs checked against the code; time and schedules; rollout and
 first deploy; empty, partial and malformed data; consumers outside the diff;
 whether each test can fail; house rules and reuse; platform behaviour), with
