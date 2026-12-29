@@ -644,6 +644,29 @@ else
   exit 1
 fi
 
+# From here on the review is on the PR, so a late failure (a bash 3.2 "bad
+# substitution" in the draft note did exactly this) must not leave the
+# worktree and artifacts behind or swallow the Slack fallback. Armed only now:
+# every exit above keeps the worktree and payload ON PURPOSE, for a retry.
+# It does not write the fan-out result: as write_fanout_result explains, a
+# failed run keeps its pane open so the failure stays visible.
+slack_attempted=0
+on_late_exit() {
+  local rc=$?
+  ((rc)) || return 0
+  set +e
+  trap - EXIT
+  echo "error: the review is posted, but post-review.sh failed after it (exit $rc); cleaning up" >&2
+  if ((slack_attempted == 0 && silent == 0)) && [[ -n "${slack_summary:-}" ]]; then
+    echo "slack: reply not posted, post this in the PR's chat thread yourself:"
+    echo "  $slack_summary"
+  fi
+  log_run posted "$event"
+  cleanup
+  exit "$rc"
+}
+trap on_late_exit EXIT
+
 # Replies in existing threads, approved at the gate with the review. Best
 # effort: the review is posted, so a failed reply is reported, not fatal.
 while IFS= read -r r; do
@@ -667,6 +690,7 @@ done < <(jq -c '.[]' <<<"$replies")
 # below), so skipping outright would strand a marker left by an earlier
 # ordinary review of this PR.
 if ((silent)); then
+  slack_attempted=1
   clear_eyes
   echo "slack: silent mode — no outcome reaction and no thread reply"
 else
@@ -682,8 +706,16 @@ else
       slack_summary="${slack_summary:${#BASH_REMATCH[0]}}"
     fi
     shopt -u nocasematch
-    slack_summary="I know this is still a draft, but I took a look.${slack_summary:+ ${slack_summary^}}"
+    # Capitalize what is left with tr: ${var^} is bash 4+, and stock macOS
+    # runs this under bash 3.2, where it is a fatal "bad substitution".
+    if [[ -n "$slack_summary" ]]; then
+      first="$(printf '%s' "${slack_summary:0:1}" | tr '[:lower:]' '[:upper:]')"
+      slack_summary="I know this is still a draft, but I took a look. ${first}${slack_summary:1}"
+    else
+      slack_summary="I know this is still a draft, but I took a look."
+    fi
   fi
+  slack_attempted=1
   slack_rc=0
   python3 "$script_dir/slack_react.py" \
     --repo "$repo" --number "$number" \
