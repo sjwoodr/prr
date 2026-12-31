@@ -39,7 +39,7 @@ chmod +x "$tmp/bin/gh"
 
 render() {
   printf '{"session_id":"statusline-test","workspace":{"current_dir":"%s"},"model":{"display_name":"Opus 5"}}' "$1" \
-    | PATH="$tmp/bin:$PATH" NO_COLOR=1 PRR_STATUSLINE_TIMINGS=0 CLAUDE_CONFIG_DIR="$tmp/cfg" "$sl"
+    | PATH="$tmp/bin:$PATH" NO_COLOR=1 PRR_STATUSLINE_TIMINGS=0 PRR_STATUSLINE_WIDTH=200 CLAUDE_CONFIG_DIR="$tmp/cfg" "$sl"
 }
 mkdir -p "$tmp/cfg/sessions"
 expect() {
